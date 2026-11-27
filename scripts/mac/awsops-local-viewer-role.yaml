@@ -60,6 +60,16 @@ Resources:
                   - ce:GetDimensionValues
                   - ce:GetTags
                 Resource: '*'
+              # FinOps baseline rightsizing rules (v2 local mode). Recommendation reads only; the
+              # account must be enrolled in Compute Optimizer. Some org SCPs deny these outright.
+              - Sid: ComputeOptimizerRead
+                Effect: Allow
+                Action:
+                  - compute-optimizer:GetEnrollmentStatus
+                  - compute-optimizer:GetEC2InstanceRecommendations
+                  - compute-optimizer:GetRDSDatabaseRecommendations
+                  - compute-optimizer:GetEBSVolumeRecommendations
+                Resource: '*'
               - Sid: BedrockInvokeForReadOnlyAI
                 Effect: Allow
                 Action:
