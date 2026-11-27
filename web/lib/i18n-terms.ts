@@ -334,6 +334,12 @@ export const TERMS: Record<string, Pair> = {
   'TGW 어태치먼트': { en: 'TGW attachments', zh: 'TGW 连接', ja: 'TGW アタッチメント' },
   'TGW 연결 VPC': { en: 'VPCs attached to TGW', zh: '连接到 TGW 的 VPC', ja: 'TGW に接続された VPC' },
   'VPC 간 연결': { en: 'Inter-VPC connections', zh: 'VPC 间连接', ja: 'VPC 間接続' },
+  'XLSX 내보내기': { en: 'Export XLSX', zh: '导出 XLSX', ja: 'XLSX エクスポート' },
+  '현재 범위의 전체 인벤토리를 리소스 종류별 시트로 받습니다': {
+    en: 'Download the whole inventory in the current scope, one sheet per resource type',
+    zh: '按资源类型分工作表下载当前范围内的全部清单',
+    ja: '現在のスコープの全インベントリをリソース種別ごとのシートでダウンロードします',
+  },
   'VPC Peering · Transit Gateway': { en: 'VPC Peering · Transit Gateway', zh: 'VPC 对等连接 · Transit Gateway', ja: 'VPC ピアリング · Transit Gateway' },
   '리소스 그래프 열기': { en: 'Open resource graph', zh: '打开资源图', ja: 'リソースグラフを開く' },
   '선택한 VPC의 피어링과 TGW 연결 구성을 조회합니다. 실제 통신 가능 여부는 라우트·보안 정책을 별도로 확인해야 합니다.': { en: 'View peering and TGW configuration for the selected VPC. Check routes and security policies separately to assess reachability.', zh: '查看所选 VPC 的对等连接和 TGW 连接配置。实际能否通信仍需单独检查路由和安全策略。', ja: '選択した VPC のピアリングと TGW 接続構成を表示します。実際の通信可否はルートとセキュリティポリシーを別途確認する必要があります。' },

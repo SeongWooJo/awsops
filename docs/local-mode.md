@@ -4,8 +4,8 @@ Local mode runs the v2 web on `127.0.0.1` with no AWS-hosted pieces in front of 
 operator who cannot pay for the cloud deployment. It is **off by default**: every switch is
 env-gated (`AWSOPS_LOCAL_MODE=1`), so an ECS deployment behaves exactly as upstream.
 
-Decision record: ADR-010 in the v1 line of this repository
-(`docs/decisions/010-local-mac-single-operator.md` on `SeongWooJo/awsops-mac-연결`).
+Decision record: [L-001](decisions/L001-local-mac-single-operator.md) (ADR-010 on the v1 line,
+`SeongWooJo/awsops-mac-연결`).
 
 ## What changes
 
@@ -35,6 +35,33 @@ Decision record: ADR-010 in the v1 line of this repository
 - AgentCore / AI with live data.
 - SG rule traffic evidence (S3 Flow Logs + Athena broker Lambda).
 
+## Prerequisites
+
+- **Read-only viewer role** in each account (the web never uses write-capable credentials):
+
+  ```bash
+  aws cloudformation deploy --stack-name awsops-local-viewer \
+    --template-file scripts/v2/local/awsops-local-viewer-role.yaml \
+    --capabilities CAPABILITY_NAMED_IAM \
+    --parameter-overrides TrustedPrincipalArn=<IAM user or SSO role ARN used on the Mac>
+  ```
+
+  `ViewOnlyAccess` + `SecurityAudit` (metadata/config only) + CloudWatch metrics, CloudTrail event
+  lookup, Cost Explorer and Compute Optimizer reads, Bedrock invoke. No S3 object / DynamoDB item /
+  log body reads, no writes. Then add a profile to `~/.aws/config`:
+
+  ```ini
+  [profile awsops-local]
+  role_arn = arn:aws:iam::<account-id>:role/AWSopsLocalViewerRole
+  source_profile = default
+  role_session_name = awsops-local
+  region = ap-northeast-2
+  ```
+
+- **Steampipe** on `127.0.0.1:9193` (`steampipe service start --database-listen local`) with the AWS
+  plugin and one connection per account plus the `aws` aggregator in `~/.steampipe/config/aws.spc`
+  (`profile = "awsops-local"`). **Powerpipe**, **Docker**, **uv**.
+
 ## Run
 
 ```bash
@@ -56,6 +83,13 @@ bash scripts/v2/local/schedule.sh render 15   # print the LaunchAgent plist with
 ```
 
 Each refresh is read-only AWS API calls through the viewer profile (about 15–40 s for one account).
+
+Other devices (optional): `bash scripts/v2/local/tailscale.sh on|off|status` — `tailscale serve`
+on the tailnet only (never `funnel`); open it by machine name. Everyone who reaches it is the local
+admin, so keep the tailnet to your own devices.
+
+Local-line extra: inventory pages have **XLSX 내보내기** (`/api/inventory/export`) — a Summary sheet
+plus one sheet per resource type for the current scope, from the synced inventory (no AWS calls).
 
 Secrets live in `~/.config/awsops-v2/local.env` (mode 600), outside the repository. Logs go to
 `~/Library/Logs/awsops/` (`v2-web.log`, `v2-sync.jsonl`).

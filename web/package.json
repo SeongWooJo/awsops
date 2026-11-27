@@ -46,6 +46,7 @@
     "clsx": "^2.1.1",
     "cytoscape": "^3.35.0",
     "cytoscape-fcose": "^2.2.0",
+    "exceljs": "^4.4.0",
     "jose": "^6.2.15",
     "jszip": "3.10.2",
     "lucide-react": "^1.68.0",

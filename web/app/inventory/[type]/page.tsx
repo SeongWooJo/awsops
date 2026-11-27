@@ -453,6 +453,8 @@ function ScopedInventoryTypePage({ type, scope, queryScope }: {
         subtitle={rows === null ? undefined : `${spec.group} · ${totalCount.toLocaleString()}개 리소스`}
         right={<div className="flex flex-wrap items-center gap-2">
           {type === 'vpc' && <a href="#vpc-connectivity" className="rounded-md border border-ink-200 bg-card px-3 py-1.5 text-[12px] hover:bg-ink-50">{tt('VPC 간 연결')}</a>}
+          <a href={`/api/inventory/export?${queryScope}`} download title={tt('현재 범위의 전체 인벤토리를 리소스 종류별 시트로 받습니다')}
+            className="rounded-md border border-ink-200 bg-card px-3 py-1.5 text-[12px] hover:bg-ink-50">{tt('XLSX 내보내기')}</a>
           <RefreshButton busy={busy || (rows === null && !err)} onClick={refresh} capturedAt={captured} />
         </div>}
       />
