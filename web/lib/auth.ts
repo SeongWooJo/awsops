@@ -1,6 +1,7 @@
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import type { PoolClient } from 'pg';
 import { getPool } from './db';
+import { localUser } from './local-mode';
 
 export interface User {
   sub: string;
@@ -285,6 +286,9 @@ export async function revokeSessionsFor(sub: string, iat: number): Promise<void>
 
 /** Re-verify the edge-set Cognito id_token (awsops_token cookie). Returns the user or null. */
 export async function verifyUser(cookieHeader: string | null): Promise<User | null> {
+  // Local mode: no edge/Cognito — the single local operator (127.0.0.1 only). See local-mode.ts.
+  const local = localUser();
+  if (local) return local;
   const token = parseCookie(cookieHeader, 'awsops_token');
   if (!token) return null;
   const region = process.env.AWS_REGION || 'ap-northeast-2';
@@ -404,6 +408,8 @@ const SIGNOUT_CLOCK_TOLERANCE = '5 minutes';
  * that may be stolen but is still (nearly) live. Never use this for granting access — only for
  * extracting a trusted `sub` to revoke. */
 export async function verifyUserForSignout(cookieHeader: string | null): Promise<User | null> {
+  const local = localUser();
+  if (local) return local;
   const token = parseCookie(cookieHeader, 'awsops_token');
   if (!token) return null;
   const region = process.env.AWS_REGION || 'ap-northeast-2';

@@ -1,6 +1,7 @@
 import { Pool, types as pgTypes } from 'pg';
 import { Signer } from '@aws-sdk/rds-signer';
 import { ObservedDbClient } from './db-connection';
+import { isLocalMode, localDbConfig } from './local-mode';
 
 let pool: Pool | null = null;
 
@@ -22,6 +23,23 @@ pgTypes.setTypeParser(pgTypes.builtins.INT8, (v) => Number(v));
 // (15-min validity). Signing is local, but resolving/refreshing the task-role
 // credentials can require an ECS metadata HTTP request.
 export function getPool(): Pool {
+  if (!pool && isLocalMode()) {
+    // Local mode: password auth against a loopback PostgreSQL as the same awsops_web role.
+    const user = process.env.AURORA_USER || 'awsops_web';
+    const local = localDbConfig(user);
+    pool = new Pool({
+      Client: ObservedDbClient,
+      host: local.host,
+      port: local.port,
+      database: process.env.AURORA_DATABASE || 'awsops',
+      user,
+      password: local.password,
+      ssl: false,
+      max: 3,
+      connectionTimeoutMillis: 5000,
+      idleTimeoutMillis: 10000,
+    });
+  }
   if (!pool) {
     const signer = new Signer({
       hostname: process.env.AURORA_ENDPOINT!,
