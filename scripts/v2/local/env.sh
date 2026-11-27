@@ -38,6 +38,12 @@ export GRAPH_REBUILD_INTERVAL_MINS="${GRAPH_REBUILD_INTERVAL_MINS:-0}"
 # Refresh buttons: routes check INV_SYNC_FUNCTION is set; in local mode triggerSync() runs the
 # local pipeline instead of invoking a Lambda, so this is only a marker.
 export INV_SYNC_FUNCTION="${INV_SYNC_FUNCTION:-local-mode}"
+# Jobs: routes check JOBS_QUEUE_URL is set; in local mode enqueueJob() wakes scripts/v2/local/run-jobs.sh
+# instead of sending to SQS, so this is only a marker. Feature gates for the job types run locally:
+export JOBS_QUEUE_URL="${JOBS_QUEUE_URL:-local-mode}"
+export FINOPS_BASELINE_ENABLED="${FINOPS_BASELINE_ENABLED:-true}"
+export NETWORK_PATH_CHECK_ENABLED="${NETWORK_PATH_CHECK_ENABLED:-true}"
+export POWERPIPE_MOD_DIR="${POWERPIPE_MOD_DIR:-$HOME/.local/share/awsops-v2/powerpipe}"
 export AWSOPS_LOCAL_REPO_DIR="$REPO_DIR"
 
 WEB_HOST=127.0.0.1

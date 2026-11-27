@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto';
 import { SQSClient, SendMessageCommand } from '@aws-sdk/client-sqs';
 import { getPool } from '@/lib/db';
+import { isLocalMode } from '@/lib/local-mode';
 
 let sqs: SQSClient | null = null;
 function getSqs(): SQSClient {
@@ -170,6 +171,13 @@ export async function enqueueJob(
     sendType = existing.type;
     sendPayload = existing.payload ?? {};
     sendDryRun = existing.dry_run;
+  }
+
+  // Local mode: the ledger row above is the queue; wake the local runner instead of SQS.
+  if (isLocalMode()) {
+    const { wakeLocalJobRunner } = await import('./local-jobs');
+    wakeLocalJobRunner();
+    return { job_id: jobId, status, payload: sendPayload };
   }
 
   try {

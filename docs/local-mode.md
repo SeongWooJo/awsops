@@ -18,12 +18,18 @@ Decision record: ADR-010 in the v1 line of this repository
 | Refresh buttons invoke the sync Lambda (`triggerSync`) | `web/lib/local-refresh.ts`: run `sync.sh`, then rebuild flow/infra/trace graphs in-process, then publish the service topology — one at a time, later requests merged |
 | EventBridge `rate(15 minutes)` sync + graph rebuild timer | **off by default**; `scripts/v2/local/schedule.sh <minutes>` installs a LaunchAgent that runs `refresh.sh` (`GRAPH_REBUILD_INTERVAL_MINS=0`) |
 | Service topology publisher on a private host | `scripts/v2/local/publish-topology.sh` (as `awsops_worker`) |
+| Jobs: `worker_jobs` ledger + SQS → Step Functions → Lambda/Fargate worker | ledger unchanged; `enqueueJob()` wakes `scripts/v2/local/run-jobs.sh` (`web/lib/local-jobs.ts`), which runs the **unmodified** `handlers.REGISTRY` via `worker_local.py` (only `db.connect` and the Steampipe URL are swapped). Local types: `compliance`, `finops_baseline`, `network_path`, `noop`; any other type is failed at once with "not available in local mode" |
+| Daily FinOps dispatcher (EventBridge) | manual: `scripts/v2/local/finops.sh` (`--force` to rerun the same day) |
 | Task role credentials | AWS CLI profile that assumes a **read-only viewer role** (`AWS_PROFILE`, default `awsops-local`) |
 
 ## Not available (yet)
 
-- Jobs that go SQS → Step Functions → Lambda/Fargate: compliance runs, FinOps baseline,
-  network-path checks, diagnosis, insights (`JOBS_QUEUE_URL` unset → 503).
+- Jobs that need AWS-hosted pieces: AI diagnosis report, insights, datasource indexing,
+  connector registration, SG-rule Athena scan (failed immediately with a clear message).
+- Network Path Check runs: upstream itself answers `unimplemented` for new runs in this release
+  (live re-read not implemented) — not a local-mode limitation.
+- FinOps rightsizing rules need Compute Optimizer read access (and the account enrolled); the
+  unattached-EBS rule works with inventory alone.
 - Datasource queries and connector registration (they invoke agent Lambdas), integration
   credentials (Secrets Manager).
 - AgentCore / AI with live data.

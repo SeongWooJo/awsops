@@ -50,6 +50,11 @@ echo "[4/6] npm deps (web, scripts/v2)"
 (cd "$REPO_DIR/scripts/v2" && npm ci --no-audit --no-fund >/dev/null)
 (cd "$REPO_DIR/web" && npm ci --no-audit --no-fund >/dev/null)
 
+echo "[4b] Powerpipe CIS mod for compliance jobs ($POWERPIPE_MOD_DIR)"
+mkdir -p "$POWERPIPE_MOD_DIR"
+(cd "$POWERPIPE_MOD_DIR" && { [ -f mod.pp ] || powerpipe mod init >/dev/null; } \
+    && powerpipe mod install github.com/turbot/steampipe-mod-aws-compliance >/dev/null)
+
 echo "[5/6] Migrations"
 node "$REPO_DIR/scripts/v2/local/migrate-local.mjs"
 
