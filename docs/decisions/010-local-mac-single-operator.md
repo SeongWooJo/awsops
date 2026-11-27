@@ -1,6 +1,6 @@
 # ADR-010: Run AWSops on a Local Mac for a Single Operator / 맥 로컬 실행 (1인 운영 · 고정비 0)
 
-## Status: Proposed / 상태: 제안
+## Status: Accepted (2026-11-28) / 상태: 승인됨
 
 ## Summary (English)
 
@@ -10,8 +10,11 @@ Run the v1 dashboard (Next.js + Steampipe + Powerpipe) on the operator's own Mac
 short-lived IAM Identity Center sessions and per-account **view-only** roles instead of long-lived
 keys (interim: a long-lived key may only assume a read-only role), (2) keep collection, retention
 and alerting inside AWS (a monitoring account) and treat the Mac as a viewer, and (3) keep the AI
-**read-only** — no AgentCore gateway tools, no write actions. An enterprise deployment would put
-the same structure back in the cloud (upstream v2: ECS Fargate + Aurora).
+**read-only** — no AgentCore gateway tools, no write actions. v1-local is transitional: inventory,
+monitoring, cost, security/compliance, integrations and network diagrams move to the upstream v2 web
+(`aws-samples/sample-awsops`) run in a thin, env-gated **local mode** (local Postgres, local inventory
+sync, local job runner; Cognito/IAM-DB-auth/SQS/Secrets Manager swapped out). An enterprise deployment
+would put the same structure back in the cloud (upstream v2: ECS Fargate + Aurora).
 
 ## Context / 컨텍스트
 
@@ -80,6 +83,19 @@ Cognito MFA OFF, 도구 결과(로그 · 태그)를 신뢰 불가 데이터로 �
    지시로 취급하지 않는 장치를 정한다.
 5. **비용 데이터.** Cost Explorer(요청당 $0.01)는 캐시 워머 주기로 부르지 않고 하루 한 번 스냅샷
    (`src/lib/cost-snapshot.ts`)으로 받는다. 조직이 생기면 관리 계정에서 계정별로 한 번에 묻는다.
+6. **단계적 이행: v1 로컬(과도기) → v2 로컬 모드.**
+   - 지금은 이 저장소(v1)를 맥에서 돌린다(`scripts/mac/`).
+   - 리소스 목록 · 모니터링 · 비용 · 보안/컴플라이언스 · 외부 연동 · 네트워크 다이어그램은 원작자 v2
+     (`aws-samples/sample-awsops`, MIT-0) 웹을 **로컬 모드**로 돌려 쓴다. v2 의 화면 · API 는 그대로 두고,
+     AWS 를 전제한 몇 지점만 환경변수로 켜는 얇은 로컬 층으로 바꾼다 — DB 연결(IAM 토큰 → 비밀번호),
+     사용자 검증(Cognito → 로컬 사용자), 작업 넣기(SQS → 로컬 테이블), 비밀값(Secrets Manager → 로컬),
+     그리고 로컬 Postgres · 로컬 인벤토리 동기화(v2 동기화 코드 재사용) · 로컬 작업 실행기(compliance ·
+     finops_baseline · network_path)를 둔다.
+   - 빼는 것: SG 규칙별 트래픽 근거(S3 Flow Logs + Athena 중계 Lambda), 진단 · 인사이트 · AgentCore 계열.
+   - AI 는 공급자를 정한 뒤 v2 에 로컬 DB 를 SELECT 만 하는 조회 도구(v2 마이그레이션의 SELECT 전용 DB
+     역할)를 붙이고, 그때 v1 을 정리한다.
+   - 근거: v2 기능을 v1 에 옮겨 심으면 화면 약 25개 · API 약 50개를 다시 써야 해 3~6주, 로컬 모드는
+     약 1.5~2.5주로 추정했다.
 
 ## Consequences / 결과
 
@@ -101,7 +117,9 @@ Cognito MFA OFF, 도구 결과(로그 · 태그)를 신뢰 불가 데이터로 �
 | 같은 네트워크에서 대시보드 접근 · 사용자 헤더 위조 | `127.0.0.1` 바인딩 |
 | 로그 · 태그를 통한 프롬프트 인젝션 | AI 읽기 전용(쓰기 도구 없음) |
 | Cost Explorer 요금 누적 | 일 1회 스냅샷 |
-| v1 은 원본에서 더 이상 관리되지 않음 | 맥 실행에 필요한 수정은 이 포크에서 유지 |
+| v1 은 원본에서 더 이상 관리되지 않음 | 맥 실행에 필요한 수정은 이 포크에서 유지, 장기적으로 v2 로컬 모드로 옮김 |
+| v2 는 원본이 빠르게 바뀜 → 로컬 패치 충돌 | 로컬 층을 환경변수로 켜는 몇 파일에 모아 두고, 원본을 주기적으로 받아 맞춘다 |
+| 과도기에 앱이 둘(v1 · v2) | 포트를 나눠(3000 · 3001) 같이 돌리고, AI 를 v2 로 옮기면 v1 을 끈다 |
 
 **기업용으로 갈 때.** 같은 구조(보기 전용 역할 · AWS 쪽 수집 · AI 읽기 전용)를 클라우드에 올린다.
 원본 v2(ECS Fargate + Aurora Serverless v2)의 목표 비용은 월 약 $175~180이다
@@ -112,3 +130,7 @@ Cognito MFA OFF, 도구 결과(로그 · 태그)를 신뢰 불가 데이터로 �
 - **EC2 v1 그대로**: 월 약 $380, 실측 사용량에 비해 과하다.
 - **원본 v2**: 월 약 $175~180, 1인 학습 목적에는 여전히 비용이 크다.
 - **EC2 를 SSM 포트포워딩으로만 접속(앞단 제거)**: ALB · Cognito 비용은 빠지지만 EC2 · 디스크 비용은 남는다.
+- **v2 기능을 v1 에 옮겨 심기**: 원본 업데이트와 무관해지지만 화면 · API 를 다시 쓰고 이력용 저장소도
+  새로 만들어야 해 품이 가장 크다(3~6주 추정).
+- **v2 전체(AI · 진단 포함)를 로컬로**: v2 는 AI 의 실시간 Steampipe 경로를 일부러 꺼 두었고
+  (`steampipeAvailable()` 고정 false) AgentCore 를 전제하므로 2~4주 이상 걸리고 원작자 판단을 거스른다.
