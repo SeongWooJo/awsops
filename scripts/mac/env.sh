@@ -28,5 +28,7 @@ sp_running() {
 }
 
 port_pids() {
-    lsof -nP -tiTCP:"$1" -sTCP:LISTEN 2>/dev/null
+    # loopback only: `tailscale serve` (scripts/mac/tailscale.sh) listens on the same port number
+    # on the tailnet address, and must not be mistaken for (or killed as) the dashboard
+    lsof -nP -tiTCP@"$APP_HOST":"$1" -sTCP:LISTEN 2>/dev/null
 }
