@@ -3,6 +3,7 @@
 // 서명 검증 없이 payload만 디코딩 (Lambda@Edge에서 이미 검증됨)
 // Decode payload only without verification (already verified by Lambda@Edge)
 import { NextRequest } from 'next/server';
+import { getLocalUserEmail } from '@/lib/local-mode';
 
 export interface UserInfo {
   email: string;
@@ -26,6 +27,11 @@ function decodeJwtPayload(token: string): Record<string, string> | null {
 }
 
 export function getUserFromRequest(request: NextRequest): UserInfo {
+  // 로컬 모드: ALB 가 없으니 헤더 · 쿠키 대신 지정한 로컬 사용자를 쓴다 (127.0.0.1 바인딩 전제)
+  // Local mode: no ALB, so use the configured local user instead of headers/cookies (127.0.0.1 only)
+  const localEmail = getLocalUserEmail();
+  if (localEmail) return { email: localEmail, sub: 'local' };
+
   try {
     // 1순위: ALB 인증 헤더 (ALB에서 이미 서명 검증됨)
     const oidcData = request.headers.get('x-amzn-oidc-data');

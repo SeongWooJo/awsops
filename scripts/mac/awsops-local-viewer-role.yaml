@@ -1,0 +1,84 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  AWSops local (Mac) viewer role — read-only credentials for the dashboard running on an operator's
+  Mac (ADR-010). Metadata/config reads only (ViewOnlyAccess + SecurityAudit) plus CloudWatch metrics,
+  CloudTrail event lookup, Cost Explorer reads and Bedrock model invocation for the read-only AI.
+  No data-plane reads (no S3 GetObject, DynamoDB Scan/GetItem, log event bodies) and no writes.
+
+Parameters:
+  TrustedPrincipalArn:
+    Type: String
+    Description: >-
+      IAM principal allowed to assume this role (e.g. the operator's IAM user or SSO role ARN).
+    AllowedPattern: '^arn:aws:iam::\d{12}:(user|role)/[\w+=,.@/-]+$'
+  RoleName:
+    Type: String
+    Default: AWSopsLocalViewerRole
+    AllowedPattern: '^[\w+=,.@-]{1,64}$'
+
+Resources:
+  LocalViewerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref RoleName
+      Description: AWSops local (Mac) dashboard - read-only viewer (ADR-010)
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Ref TrustedPrincipalArn
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/job-function/ViewOnlyAccess
+        - arn:aws:iam::aws:policy/SecurityAudit
+      Policies:
+        - PolicyName: awsops-local-viewer-extras
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: CloudWatchMetricsRead
+                Effect: Allow
+                Action:
+                  - cloudwatch:GetMetricData
+                  - cloudwatch:GetMetricStatistics
+                  - cloudwatch:ListMetrics
+                  - cloudwatch:DescribeAlarms
+                  - cloudwatch:DescribeAlarmHistory
+                Resource: '*'
+              - Sid: CloudTrailLookup
+                Effect: Allow
+                Action:
+                  - cloudtrail:LookupEvents
+                Resource: '*'
+              - Sid: CostExplorerRead
+                Effect: Allow
+                Action:
+                  - ce:GetCostAndUsage
+                  - ce:GetCostForecast
+                  - ce:GetDimensionValues
+                  - ce:GetTags
+                Resource: '*'
+              - Sid: BedrockInvokeForReadOnlyAI
+                Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                  - bedrock:Converse
+                  - bedrock:ConverseStream
+                Resource:
+                  - !Sub 'arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*'
+                  - 'arn:aws:bedrock:*::foundation-model/*'
+      Tags:
+        - Key: Realm
+          Value: awsops
+        - Key: ServiceComponent
+          Value: awsops-local
+        - Key: ManagedBy
+          Value: cloudformation
+
+Outputs:
+  RoleArn:
+    Description: Role ARN to put in the local AWS CLI profile (role_arn)
+    Value: !GetAtt LocalViewerRole.Arn

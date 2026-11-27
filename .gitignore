@@ -87,3 +87,6 @@ data/memory/
 
 # reports (auto-generated)
 reports/
+
+# report scheduler state (auto-generated)
+data/report-schedule.json

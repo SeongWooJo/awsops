@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { execFileSync } from 'child_process';
 import { readFileSync, writeFileSync } from 'fs';
 import { resolve } from 'path';
+import { blockInLocalMode } from '@/lib/local-mode';
 
 const HOME = process.env.HOME || '/home/ec2-user';
 const K8S_SPC_PATH = resolve(HOME, '.steampipe/config/kubernetes.spc');
@@ -40,6 +41,9 @@ function addConnectionIfMissing(clusterName: string, contextArn: string) {
 
 // POST: Register kubeconfig + add Steampipe connection + restart Steampipe
 export async function POST(req: NextRequest) {
+  // 로컬 모드: kubeconfig · kubernetes.spc 를 바꾸고 Steampipe 를 재시작하는 등록은 막는다
+  const blocked = blockInLocalMode('EKS kubeconfig registration');
+  if (blocked) return blocked;
   try {
     const { clusterName, region } = await req.json();
 

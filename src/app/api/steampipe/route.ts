@@ -9,6 +9,16 @@ import { getConfig, saveConfig, validateAccountId, getAccounts, isMultiAccount }
 import type { AccountConfig } from '@/lib/app-config';
 import { getCacheWarmerStatus, ensureCacheWarmerStarted } from '@/lib/cache-warmer';
 import { getUserFromRequest } from '@/lib/auth-utils';
+import { blockInLocalMode } from '@/lib/local-mode';
+
+// Cost Explorer 가용성 확인 기간(최근 7일)을 Node 에서 계산 — `date -d` 는 GNU 전용이라 macOS 에서 실패한다
+// Cost Explorer probe window (last 7 days) computed in Node — `date -d` is GNU-only and fails on macOS
+function costProbeWindow(): string {
+  const fmt = (d: Date) => d.toISOString().slice(0, 10);
+  const end = new Date();
+  const start = new Date(end.getTime() - 7 * 24 * 60 * 60 * 1000);
+  return `Start=${fmt(start)},End=${fmt(end)}`;
+}
 
 const COST_QUERY_KEYS = ['monthlyCost', 'costSummary', 'dailyCost', 'serviceCost', 'costDetail'];
 
@@ -107,6 +117,9 @@ export async function PUT(request: NextRequest) {
 
     const adminActions = ['add-account', 'remove-account', 'init-host'];
     if (action && adminActions.includes(action)) {
+      // 로컬 모드: ~/.aws/config · aws.spc · config.json 을 바꾸는 계정 관리는 막는다 (scripts/mac/ 으로 관리)
+      const blocked = blockInLocalMode(`Account management (${action})`);
+      if (blocked) return blocked;
       const user = getUserFromRequest(request);
       if (user.email === 'anonymous') {
         return NextResponse.json({ error: 'Authentication required for account management.' }, { status: 401 });
@@ -161,7 +174,7 @@ export async function PUT(request: NextRequest) {
       let eksEnabled = false;
       try {
         execSync(
-          `aws ce get-cost-and-usage --time-period Start=$(date -d '7 days ago' +%Y-%m-%d),End=$(date +%Y-%m-%d) --granularity DAILY --metrics BlendedCost --output json`,
+          `aws ce get-cost-and-usage --time-period ${costProbeWindow()} --granularity DAILY --metrics BlendedCost --output json`,
           { timeout: 15000, encoding: 'utf-8' }
         );
         costEnabled = true;
@@ -242,7 +255,7 @@ export async function PUT(request: NextRequest) {
           // Detect host features
           let hostCostEnabled = false;
           let hostEksEnabled = false;
-          try { execSync('aws ce get-cost-and-usage --time-period Start=$(date -d "7 days ago" +%Y-%m-%d),End=$(date +%Y-%m-%d) --granularity DAILY --metrics BlendedCost --output json', { timeout: 8000, encoding: 'utf-8' }); hostCostEnabled = true; } catch {}
+          try { execSync(`aws ce get-cost-and-usage --time-period ${costProbeWindow()} --granularity DAILY --metrics BlendedCost --output json`, { timeout: 8000, encoding: 'utf-8' }); hostCostEnabled = true; } catch {}
           try { execSync('aws eks list-clusters --output json', { timeout: 5000, encoding: 'utf-8' }); hostEksEnabled = true; } catch {}
 
           // 표시명: IAM 계정 별칭 → 없으면 계정 ID / Display name: IAM account alias, fallback to account ID
@@ -325,7 +338,7 @@ export async function PUT(request: NextRequest) {
       let eksEnabled = false;
       try {
         execSync(
-          `aws ce get-cost-and-usage --time-period Start=$(date -d '7 days ago' +%Y-%m-%d),End=$(date +%Y-%m-%d) --granularity DAILY --metrics BlendedCost --profile ${profileName} --output json`,
+          `aws ce get-cost-and-usage --time-period ${costProbeWindow()} --granularity DAILY --metrics BlendedCost --profile ${profileName} --output json`,
           { timeout: 15000, encoding: 'utf-8' }
         );
         costEnabled = true;
@@ -458,6 +471,9 @@ export async function POST(request: NextRequest) {
 
     // EKS Access Entry registration / EKS Access Entry 등록
     if (body.action === 'eks-register-access') {
+      // 로컬 모드: EKS Access Entry 생성(AWS 쓰기)은 막는다
+      const blocked = blockInLocalMode('EKS access entry registration');
+      if (blocked) return blocked;
       const { clusterName, region, principalArn } = body as { clusterName: string; region: string; principalArn: string };
       if (!clusterName || !principalArn) {
         return NextResponse.json({ error: 'clusterName and principalArn required' }, { status: 400 });

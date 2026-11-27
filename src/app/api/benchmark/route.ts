@@ -5,7 +5,9 @@ import { join } from 'path';
 import { validateAccountId, getAccountById, isMultiAccount } from '@/lib/app-config';
 
 const RESULTS_DIR = '/tmp/powerpipe-results';
-const MOD_DIR = '/home/ec2-user/awsops/powerpipe';
+// 저장소 안 powerpipe/ (EC2 에서는 /home/ec2-user/awsops/powerpipe 와 같음) — 필요하면 환경변수로 바꾼다
+// Repo-local powerpipe/ (same as /home/ec2-user/awsops/powerpipe on EC2); override via env if needed
+const MOD_DIR = process.env.AWSOPS_POWERPIPE_DIR || join(process.cwd(), 'powerpipe');
 
 const ALLOWED_BENCHMARKS = ['cis_v300', 'cis_v200', 'cis_v150', 'cis_v400'] as const;
 type BenchmarkId = typeof ALLOWED_BENCHMARKS[number];
