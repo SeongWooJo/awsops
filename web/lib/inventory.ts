@@ -5,6 +5,7 @@ import { INVENTORY_TYPES } from '@/lib/inventory-types';
 import { AGG_DERIVED_KEYS } from '@/lib/inventory-derived';
 import type { User } from '@/lib/auth';
 import { redactInventorySecrets } from './inventory-redaction';
+import { isLocalMode } from './local-mode';
 
 const REGION = process.env.AWS_REGION || 'ap-northeast-2';
 let lambda: LambdaClient | null = null;
@@ -208,6 +209,11 @@ export async function readResources(type: string, { limit, offset, regions = '__
 }
 
 export async function triggerSync(type: string): Promise<{ status: 'queued' }> {
+  // Local mode: run the sync on this Mac instead of invoking the Lambda (docs/local-mode.md).
+  if (isLocalMode()) {
+    const { requestLocalRefresh } = await import('./local-refresh');
+    return requestLocalRefresh(type);
+  }
   const fn = process.env.INV_SYNC_FUNCTION;
   if (!fn) throw new Error('INV_SYNC_FUNCTION not set');
   const out = await lambdaClient().send(new InvokeCommand({

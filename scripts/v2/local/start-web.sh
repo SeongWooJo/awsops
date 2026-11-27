@@ -9,7 +9,8 @@ mkdir -p "$LOG_DIR"
 [ -f "$WEB/.next/standalone/server.js" ] || { echo "no standalone build — run: (cd web && npm run build)"; exit 1; }
 [ -n "${AWSOPS_LOCAL_DB_WEB_PASSWORD:-}" ] || { echo "AWSOPS_LOCAL_DB_WEB_PASSWORD missing ($LOCAL_ENV_FILE)"; exit 1; }
 docker ps --format '{{.Names}}' | grep -qx "$PG_CONTAINER" || docker start "$PG_CONTAINER" >/dev/null
-if lsof -nP -tiTCP:"$WEB_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+# loopback only: `tailscale serve` listens on the same port number on the tailnet address
+if lsof -nP -tiTCP@"$WEB_HOST":"$WEB_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
     echo "port $WEB_PORT already in use"; exit 1
 fi
 

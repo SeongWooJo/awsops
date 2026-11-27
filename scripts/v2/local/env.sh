@@ -29,13 +29,21 @@ export HOST_ACCOUNT_ID AWS_ACCOUNT_ID="${AWS_ACCOUNT_ID:-$HOST_ACCOUNT_ID}"
 export SSM_ADMIN_EMAILS_PARAM="" SSM_RUNTIME_ARN_PARAM="" SSM_INTERPRETER_ID_PARAM="" SSM_MEMORY_ID_PARAM=""
 export HOST_ACCOUNT_ALIAS="${HOST_ACCOUNT_ALIAS:-Host}"
 
-# Topology: the web process rebuilds the flow/infra/service graphs from inventory (DB-only)
+# Topology pages read graphs the refresh pipeline (web/lib/local-refresh.ts) rebuilds after each sync.
+# The web's own periodic graph timer stays OFF — nothing runs on a schedule unless
+# scripts/v2/local/schedule.sh is given an interval.
 export TOPOLOGY_ENTITIES_ENABLED="${TOPOLOGY_ENTITIES_ENABLED:-true}"
-export GRAPH_REBUILD_INTERVAL_MINS="${GRAPH_REBUILD_INTERVAL_MINS:-15}"
+export GRAPH_REBUILD_INTERVAL_MINS="${GRAPH_REBUILD_INTERVAL_MINS:-0}"
+
+# Refresh buttons: routes check INV_SYNC_FUNCTION is set; in local mode triggerSync() runs the
+# local pipeline instead of invoking a Lambda, so this is only a marker.
+export INV_SYNC_FUNCTION="${INV_SYNC_FUNCTION:-local-mode}"
+export AWSOPS_LOCAL_REPO_DIR="$REPO_DIR"
 
 WEB_HOST=127.0.0.1
 WEB_PORT="${AWSOPS_V2_PORT:-3001}"
-LOG_DIR="${AWSOPS_LOG_DIR:-$HOME/Library/Logs/awsops}"
+export AWSOPS_LOG_DIR="${AWSOPS_LOG_DIR:-$HOME/Library/Logs/awsops}"
+LOG_DIR="$AWSOPS_LOG_DIR"
 PG_CONTAINER="${AWSOPS_PG_CONTAINER:-awsops-v2-pg}"
 
 steampipe_password() {

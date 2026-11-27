@@ -15,7 +15,8 @@ Decision record: ADR-010 in the v1 line of this repository
 | CloudFront + Lambda@Edge + Cognito, BFF re-verifies the JWT | one local operator (`AWSOPS_LOCAL_USER`, admin group); the web binds to `127.0.0.1` only — `web/lib/auth.ts` |
 | Migrations as a Fargate task (Secrets Manager master secret) | same `migrateDatabase()` via `scripts/v2/local/migrate-local.mjs`; it pre-creates `rds_iam` and sets local role passwords |
 | Inventory sync Lambda every 15 min, self-invoking per type | `scripts/v2/steampipe/sync_lambda.py` imported **unmodified**; `scripts/v2/local/sync_local.py` swaps its two connection factories and loops over types |
-| Graph rebuild timer (`GRAPH_REBUILD_INTERVAL_MINS`) | same timer in the local web process (env set in `scripts/v2/local/env.sh`) |
+| Refresh buttons invoke the sync Lambda (`triggerSync`) | `web/lib/local-refresh.ts`: run `sync.sh`, then rebuild flow/infra/trace graphs in-process, then publish the service topology — one at a time, later requests merged |
+| EventBridge `rate(15 minutes)` sync + graph rebuild timer | **off by default**; `scripts/v2/local/schedule.sh <minutes>` installs a LaunchAgent that runs `refresh.sh` (`GRAPH_REBUILD_INTERVAL_MINS=0`) |
 | Service topology publisher on a private host | `scripts/v2/local/publish-topology.sh` (as `awsops_worker`) |
 | Task role credentials | AWS CLI profile that assumes a **read-only viewer role** (`AWS_PROFILE`, default `awsops-local`) |
 
@@ -32,11 +33,23 @@ Decision record: ADR-010 in the v1 line of this repository
 
 ```bash
 bash scripts/v2/local/setup.sh            # once: Node 26 (private), local.env, Postgres, deps, migrations, build
-bash scripts/v2/local/sync.sh             # inventory sync (all types) — rerun when you want fresh data
 bash scripts/v2/local/start-web.sh        # http://127.0.0.1:3001
-bash scripts/v2/local/publish-topology.sh # service topology snapshot
+bash scripts/v2/local/refresh.sh          # manual refresh: sync → graphs → service topology (= "전체 동기화" button)
 bash scripts/v2/local/stop-web.sh
 ```
+
+Lower-level pieces: `sync.sh [type ...]` (inventory only), `publish-topology.sh`.
+
+Periodic refresh is **off** until you give it an interval:
+
+```bash
+bash scripts/v2/local/schedule.sh status      # off by default
+bash scripts/v2/local/schedule.sh 15          # every 15 minutes (5–1440); launchd runs once on wake if missed
+bash scripts/v2/local/schedule.sh off
+bash scripts/v2/local/schedule.sh render 15   # print the LaunchAgent plist without installing it
+```
+
+Each refresh is read-only AWS API calls through the viewer profile (about 15–40 s for one account).
 
 Secrets live in `~/.config/awsops-v2/local.env` (mode 600), outside the repository. Logs go to
 `~/Library/Logs/awsops/` (`v2-web.log`, `v2-sync.jsonl`).
