@@ -164,7 +164,7 @@ nohup npm run start > /tmp/awsops-server.log 2>&1 &
 sleep 3
 
 # 확인 / Verify
-HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:3000/awsops 2>/dev/null || echo "000")
+HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:3000 2>/dev/null || echo "000")
 echo "  서버 상태 / Server: HTTP $HTTP_CODE"
 
 ###############################################################################

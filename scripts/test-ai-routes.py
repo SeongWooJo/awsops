@@ -16,7 +16,7 @@ from datetime import datetime
 from collections import OrderedDict
 
 # -- Configuration / 설정 --------------------------------------------------
-URL = "http://localhost:3000/awsops/api/ai"
+URL = "http://localhost:3000/api/ai"
 TIMEOUT = 90
 
 # Parse CLI args / CLI 인자 파싱

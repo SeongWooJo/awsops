@@ -50,11 +50,11 @@ check() {
 echo -e "${CYAN}[1/5] Services${NC}"
 
 # Steampipe
-SP=$(steampipe service status 2>&1 | grep -q "running" && echo "OK" || echo "NOT RUNNING")
+SP=$(steampipe service status 2>&1 | grep -q "is running" && echo "OK" || echo "NOT RUNNING")
 check "Steampipe service (port 9193)" "$SP"
 
 # Next.js
-NJ=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:3000/awsops 2>/dev/null)
+NJ=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:3000 2>/dev/null)
 check "Next.js server (port 3000)" "$([ "$NJ" = "200" ] && echo OK || echo "HTTP $NJ")"
 
 # -- [2/5] Steampipe Queries --------------------------------------------------
@@ -63,7 +63,7 @@ echo -e "${CYAN}[2/5] Steampipe Queries (18 tables)${NC}"
 
 test_query() {
     local name="$1" sql="$2"
-    RESULT=$(curl -s --max-time 30 -X POST http://localhost:3000/awsops/api/steampipe \
+    RESULT=$(curl -s --max-time 30 -X POST http://localhost:3000/api/steampipe \
         -H "Content-Type: application/json" \
         -d "{\"queries\":{\"test\":\"$sql\"}}" 2>/dev/null | \
         python3 -c "
@@ -119,7 +119,7 @@ while IFS= read -r page; do
 done < <(find "$WORK_DIR/src/app" -name "page.tsx" -not -path "*/api/*" 2>/dev/null | sort)
 
 for page in "${PAGES[@]}"; do
-    HTTP=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:3000/awsops${page}" 2>/dev/null)
+    HTTP=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:3000${page}" 2>/dev/null)
     LABEL="/awsops${page}"
     [ -z "$page" ] && LABEL="/awsops/"
     check "$LABEL" "$([ "$HTTP" = "200" ] && echo OK || echo "HTTP $HTTP")"

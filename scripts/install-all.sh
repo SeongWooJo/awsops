@@ -111,7 +111,7 @@ echo -e "${GREEN}===============================================================
 echo -e "${GREEN}   Installation Complete${NC}"
 echo -e "${GREEN}=================================================================${NC}"
 echo ""
-echo "  Dashboard:  http://localhost:3000/awsops"
+echo "  Dashboard:  http://localhost:3000"
 echo ""
 echo "  Services running on this EC2 instance:"
 echo "    - Steampipe (embedded PostgreSQL, port 9193)"

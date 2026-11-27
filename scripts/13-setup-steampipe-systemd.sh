@@ -112,7 +112,7 @@ echo -e "  ${GREEN}ec2-user may now: sudo systemctl restart steampipe.service${N
 echo -e "${CYAN}[5/5] Enabling and starting the unit...${NC}"
 systemctl daemon-reload
 # Stop any CLI-started instance so systemd owns the processes (its cgroup).
-if sudo -iu "$SERVICE_USER" "$STEAMPIPE_BIN" service status 2>/dev/null | grep -qi running; then
+if sudo -iu "$SERVICE_USER" "$STEAMPIPE_BIN" service status 2>/dev/null | grep -qi "is running"; then
     echo -e "  ${YELLOW}Stopping CLI-started Steampipe to adopt it into systemd...${NC}"
     sudo -iu "$SERVICE_USER" "$STEAMPIPE_BIN" service stop --force || true
     sleep 2
