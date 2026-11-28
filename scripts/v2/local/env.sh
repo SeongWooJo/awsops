@@ -47,7 +47,7 @@ export POWERPIPE_MOD_DIR="${POWERPIPE_MOD_DIR:-$HOME/.local/share/awsops-v2/powe
 export AWSOPS_LOCAL_REPO_DIR="$REPO_DIR"
 
 WEB_HOST=127.0.0.1
-WEB_PORT="${AWSOPS_V2_PORT:-3001}"
+WEB_PORT="${AWSOPS_V2_PORT:-3000}"   # the single dashboard (v1 retired on this Mac, 2026-11-28)
 export AWSOPS_LOG_DIR="${AWSOPS_LOG_DIR:-$HOME/Library/Logs/awsops}"
 LOG_DIR="$AWSOPS_LOG_DIR"
 PG_CONTAINER="${AWSOPS_PG_CONTAINER:-awsops-v2-pg}"

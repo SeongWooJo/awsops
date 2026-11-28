@@ -66,10 +66,13 @@ Decision record: [L-001](decisions/L001-local-mac-single-operator.md) (ADR-010 o
 
 ```bash
 bash scripts/v2/local/setup.sh            # once: Node 26 (private), local.env, Postgres, deps, migrations, build
-bash scripts/v2/local/start-web.sh        # http://127.0.0.1:3001
+bash scripts/v2/local/start-web.sh        # http://127.0.0.1:3000 (or start-all.sh: Steampipe → Postgres → web)
 bash scripts/v2/local/refresh.sh          # manual refresh: sync → graphs → service topology (= "전체 동기화" button)
 bash scripts/v2/local/stop-web.sh
 ```
+
+After a reboot: `bash scripts/v2/local/start-all.sh` (Steampipe → Postgres → web, no refresh, no schedule).
+`stop-all.sh` stops the web and Steampipe (`--db` also stops Postgres).
 
 Lower-level pieces: `sync.sh [type ...]` (inventory only), `publish-topology.sh`.
 
