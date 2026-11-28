@@ -23,6 +23,8 @@ import {
   ClickHouseOtelTraceSource,
   otelAggregateShape,
   TempoTraceSource,
+  TempoAggregateSource,
+  urlPathTemplate,
   MetricsCallsSource,
   mapOtelRow,
   mapTempoTrace,
@@ -1237,5 +1239,125 @@ describe('oversized Tempo producer wire contract', () => {
     expect(read.items).toHaveLength(1);
     expect(read.items[0]).toMatchObject({ service: 'bounded-api', accountId: '123456789012', environment: 'test',
       spanId: '0000000000000001', startMs: traceBudgetContract.endMs - 1000 });
+  });
+});
+
+describe('urlPathTemplate', () => {
+  it('keeps the route, dropping origin, query strings, fragments and object IDs', () => {
+    expect(urlPathTemplate('https://api.vendor.example/v2/mkypl4cdr91xuw/run?token=secret#x')).toBe('/v2/{id}/run');
+    expect(urlPathTemplate('https://h/api/clothes/6ccb9589-cb3d-4283-b082-0d752a18937a')).toBe('/api/clothes/{id}');
+    expect(urlPathTemplate('http://h:8080/orders/12345/items')).toBe('/orders/{id}/items');
+    expect(urlPathTemplate('https://www.googleapis.com/oauth2/v3/certs')).toBe('/oauth2/v3/certs');
+    expect(urlPathTemplate('/latest/api/token')).toBe('/latest/api/token');
+    expect(urlPathTemplate('https://h/a\nb')).toBeUndefined();
+    expect(urlPathTemplate(undefined)).toBeUndefined();
+  });
+
+  it('is applied to Tempo span URLs, so query strings never reach the graph', () => {
+    const [mapped] = mapTempoTrace('trace', { batches: [{
+      resource: { attributes: [{ key: 'service.name', value: { stringValue: 'api' } }] },
+      scopeSpans: [{ spans: [{ spanId: '0000000000000001', kind: 3, startTimeUnixNano: '1', endTimeUnixNano: '2',
+        attributes: [
+          { key: 'url.full', value: { stringValue: 'https://s3.example/b/key?X-Amz-Signature=secret' } },
+          { key: 'server.address', value: { stringValue: 'bucket.s3.example' } },
+          { key: 'server.port', value: { intValue: 443 } },
+          { key: 'rpc.system', value: { stringValue: 'aws-api' } },
+          { key: 'rpc.service', value: { stringValue: 'S3' } },
+          { key: 'aws.s3.bucket', value: { stringValue: 'bucket' } },
+        ] }] }],
+    }] });
+    expect(mapped).toMatchObject({ urlPath: '/b/key', serverAddress: 'bucket.s3.example', serverPort: 443,
+      rpcSystem: 'aws-api', rpcService: 'S3', awsS3Bucket: 'bucket' });
+    expect(JSON.stringify(mapped)).not.toContain('secret');
+  });
+});
+
+describe('TempoAggregateSource (whole-window TraceQL metrics)', () => {
+  const s = (labels: Record<string, string>, value: number, traceIds: string[] = []) => ({ labels, value, traceIds });
+  const id = { 'resource.service.name': 'api', 'resource.deployment.environment.name': 'prod' };
+  beforeEach(() => {
+    getDatasource.mockReset(); resolveConnConfig.mockReset(); invokeMcpLambdaTool.mockReset();
+    getDatasource.mockResolvedValue({ id: 3, kind: 'tempo', isDefault: false });
+    resolveConnConfig.mockResolvedValue({ endpoint: 'http://tempo' });
+  });
+
+  it('maps service totals, dependency rows and parent→child pairs over the whole window', async () => {
+    invokeMcpLambdaTool.mockImplementation(async ({ tool, args }: { tool: string; args: { queries: { key: string; query: string }[] } }) => {
+      if (tool === 'tempo_search') return { traces: [{ traceID: 'abc' }], collectionStatus: 'partial' };
+      expect(tool).toBe('tempo_metrics_query');
+      const keys = args.queries.map(q => q.key);
+      if (keys.includes('cov')) return { results: { cov: { series: [s({}, 12)], collectionStatus: 'ok' } }, collectionStatus: 'ok' };
+      const ok = (series: unknown[]) => ({ series, collectionStatus: series.length ? 'ok' : 'empty' });
+      const results: Record<string, unknown> = Object.fromEntries(keys.map(k => [k, ok([])]));
+      if (keys.includes('svc')) Object.assign(results, {
+        svc: ok([s({ ...id, status: 'unset' }, 90, ['abc']), s({ ...id, status: 'error' }, 10),
+          s({ 'resource.service.name': 'worker', 'resource.deployment.environment.name': 'nil', status: 'unset' }, 5)]),
+        dur: ok([s(id, 1.5)]),
+        db: ok([s({ ...id, 'span.db.system': 'postgresql', 'span.db.name': 'app', 'span.server.address': 'db.internal' }, 40)]),
+        s3: ok([s({ ...id, 'span.rpc.service': 'S3', 'span.aws.s3.bucket': 'media', status: 'unset' }, 3)]),
+        ext: ok([s({ ...id, 'span.server.address': 'api.vendor.example', 'span.url.full': 'https://api.vendor.example:8443/v2/abc12345xyz/run', status: 'unset' }, 2)]),
+        msgsys: ok([s({ 'span.messaging.system': 'aws_sqs', kind: 'producer' }, 1)]),
+      });
+      if (keys.includes('msgp0')) Object.assign(results, {
+        msgp0: ok([s({ ...id, 'span.messaging.destination.name': 'jobs', 'span.server.address': 'SQS.example', 'span.server.port': '443' }, 1)]),
+        pair1: ok([s({ ...id }, 2)]),
+      });
+      return { results, collectionStatus: 'ok' };
+    });
+    const out = await new TempoAggregateSource(3).recentSpans(60, 1000, 3_600_000);
+    expect(out.status).toBe('ok');
+    const queries = invokeMcpLambdaTool.mock.calls.flatMap(c => (c[0].args.queries ?? []) as { key: string; query: string }[]);
+    expect(queries.find(q => q.key === 'pair1')!.query)
+      .toBe('{ resource.service.name = "worker" && resource.deployment.environment.name = nil } > { resource.service.name != "worker" } | count_over_time() by (resource.service.name, resource.deployment.environment.name)');
+    const svc = out.items.filter(i => !i.edgeOnly);
+    expect(svc.map(i => [i.service, i.status, i.weight, i.environment ?? null])).toEqual([
+      ['api', 'unset', 90, 'prod'], ['api', 'error', 10, 'prod'], ['worker', 'unset', 5, null]]);
+    expect(svc[0]).toMatchObject({ traceId: 'abc', durationMs: 1500 });
+    expect(out.items.find(i => i.dbSystem)).toMatchObject({ edgeOnly: true, kind: 'CLIENT', dbHost: 'db.internal', dbName: 'app', weight: 40 });
+    expect(out.items.find(i => i.awsS3Bucket)).toMatchObject({ edgeOnly: true, rpcSystem: 'aws-api', rpcService: 'S3' });
+    expect(out.items.find(i => i.serverAddress === 'api.vendor.example')).toMatchObject({ serverPort: 8443, urlPath: '/v2/{id}/run' });
+    expect(out.items.find(i => i.messagingSystem)).toMatchObject({ kind: 'PRODUCER', messagingDestination: 'jobs', messagingBroker: 'sqs.example:443' });
+    expect(out.calls).toEqual([{ client: 'worker', server: 'api', count: 2, evidence: 'trace', rel: 'calls',
+      clientIdentity: { sourceId: 'tempo:3' }, serverIdentity: { sourceId: 'tempo:3', environment: 'prod' } }]);
+    // The same rows become a graph whose service totals are not inflated by the edge rows.
+    const graph = buildTraceGraph(out.items, out.calls!, []);
+    expect(graph.nodes.find(n => n.kind === 'service' && n.label === 'api')!.meta).toMatchObject({ spanCount: 100, errorSpanCount: 10 });
+    expect(graph.nodes.map(n => n.kind).sort()).toEqual(['db', 'external', 'queue', 's3', 'service', 'service']);
+  });
+
+  it('falls back to the sampled reader, disclosed as incomplete, when the metrics API fails', async () => {
+    invokeMcpLambdaTool.mockImplementation(async ({ tool }: { tool: string }) => {
+      if (tool === 'tempo_metrics_query') return { error: 'Tempo metrics query failed', collectionStatus: 'error' };
+      if (tool === 'tempo_search') return { traces: [], collectionStatus: 'empty' };
+      throw new Error('unexpected');
+    });
+    const out = await new TempoAggregateSource(3).recentSpans(60, 1000);
+    expect(out.status).toBe('partial');
+    expect(out.reasons).toContain('incomplete_collection');
+    expect(invokeMcpLambdaTool.mock.calls.some(c => c[0].tool === 'tempo_search')).toBe(true);
+  });
+
+  it('discloses a window that metrics only partly cover (no historical TraceQL metrics)', async () => {
+    invokeMcpLambdaTool.mockImplementation(async ({ tool, args }: { tool: string; args: { queries?: { key: string }[] } }) => {
+      if (tool === 'tempo_search') return { traces: [{ traceID: 'old' }], collectionStatus: 'partial' };
+      const keys = (args.queries ?? []).map(q => q.key);
+      if (keys.includes('cov')) return { results: { cov: { series: [], collectionStatus: 'empty' } }, collectionStatus: 'empty' };
+      return { results: { svc: { series: [s({ ...id, status: 'unset' }, 7)], collectionStatus: 'ok' } }, collectionStatus: 'ok' };
+    });
+    const out = await new TempoAggregateSource(3).recentSpans(60, 1000);
+    expect(out.items.map(i => i.weight)).toEqual([7]);
+    expect(out.status).toBe('partial');
+    expect(out.reasons).toContain('incomplete_collection');
+  });
+
+  it('marks a failed dependency query as incomplete without dropping the service totals', async () => {
+    invokeMcpLambdaTool.mockResolvedValue({ results: {
+      svc: { series: [s({ ...id, status: 'unset' }, 7)], collectionStatus: 'ok' },
+      db: { error: 'Tempo metrics query failed', collectionStatus: 'error' },
+    }, collectionStatus: 'partial' });
+    const out = await new TempoAggregateSource(3).recentSpans(60, 1000);
+    expect(out.items.map(i => i.weight)).toEqual([7]);
+    expect(out.status).toBe('partial');
+    expect(out.reasons).toContain('incomplete_collection');
   });
 });

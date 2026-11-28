@@ -105,6 +105,26 @@ publishing it on the server's loopback (`127.0.0.1:3200:3200` in compose) is eno
 OTLP ingest port alone (4317) is not. A Tempo datasource feeds the service map (trace graph, rebuilt
 by each refresh) and the slow/error trace cards.
 
+Service map from Tempo (local-line changes, `TEMPO_TRACE_AGGREGATE_ENABLED=true` in `env.sh`):
+
+- **Whole-window counts.** Upstream reads Tempo as a sample (the newest 20 traces of the hour), so
+  low-volume calls disappear behind health checks. Local mode counts every span of the last hour
+  inside Tempo with TraceQL metrics (`tempo_metrics_query` in `agent/lambda/tempo_mcp.py`, one
+  batched call) — the same idea upstream applies to ClickHouse. Service identity is service name +
+  deployment environment (Tempo groups by at most five attributes); Kubernetes workloads and span
+  links are not aggregated. If the metrics API fails, the sampled reader is used instead.
+- **History needs `flush_to_storage`.** TraceQL metrics only reach blocks Tempo keeps for metrics:
+  without `metrics_generator.processor.local_blocks.flush_to_storage: true` that is the last
+  ~30 minutes. The reader probes the window's oldest 10 minutes and marks the graph *partial*
+  (`incomplete_collection`) when search has traces there but metrics have none.
+- **S3 and external services.** Client spans are also drawn when they are AWS SDK S3 calls
+  (`rpc.system = aws-api`, `aws.s3.bucket` → an `s3` node, bound to the host inventory bucket of the
+  same name) or calls to any other address (`server.address` → one `external` node per host, labelled
+  with `peer.service` when present; detail shows up to 10 path templates — query strings dropped,
+  ID-like segments as `{id}`). Loopback, link-local (instance metadata) and OTLP export paths
+  (`/v1/traces|metrics|logs`) are not drawn. Other AWS SDK calls are not drawn; queues still come
+  from messaging attributes. These rules apply to sampled spans too.
+
 Local-line extra: inventory pages have **XLSX 내보내기** (`/api/inventory/export`) — a Summary sheet
 plus one sheet per resource type for the current scope, from the synced inventory (no AWS calls).
 

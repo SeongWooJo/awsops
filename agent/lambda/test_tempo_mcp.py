@@ -782,4 +782,80 @@ class TestSchemaIntrospection(_Base):
         http.assert_not_called()
 
 
+class TestMetricsQuery(_Base):
+    """tempo_metrics_query — batched TraceQL metrics for whole-window service-map aggregates."""
+
+    def _call(self, args):
+        out = tm.lambda_handler({"tool_name": "tempo_metrics_query", "arguments": args}, None)
+        return out["statusCode"], json.loads(out["body"])
+
+    def _args(self, **over):
+        return {"start": "1000", "end": "4600", "step": 60,
+                "queries": [{"key": "svc", "query": "{ } | count_over_time() by (resource.service.name)"}], **over}
+
+    def test_sums_samples_keeps_exemplar_trace_ids_and_strips_url_queries(self):
+        urls = []
+        series = {"series": [{
+            "labels": [{"key": "__name__", "value": {"stringValue": "count_over_time"}},
+                       {"key": "resource.service.name", "value": {"stringValue": "api"}},
+                       {"key": "span.url.full", "value": {"stringValue": "https://x.example/v1/run?sig=secret#frag"}}],
+            "samples": [{"timestampMs": "1"}, {"timestampMs": "2", "value": 3}, {"timestampMs": "3", "value": 4.5}],
+            "exemplars": [{"labels": [{"key": "trace:id", "value": {"stringValue": "abc123"}}]},
+                          {"labels": [{"key": "trace:id", "value": {"stringValue": "not hex!"}}]}],
+        }], "metrics": {"completedJobs": 1, "totalJobs": 1}}
+        def fake(m, u, headers=None, body=None, timeout=None):
+            urls.append(u)
+            return 200, series
+        with mock.patch.object(tm, "http_json", side_effect=fake):
+            status, body = self._call(self._args())
+        self.assertEqual(status, 200)
+        self.assertEqual(body["collectionStatus"], "ok")
+        q = _qs(urls[0])
+        self.assertIn("/api/metrics/query_range", urls[0])
+        self.assertEqual((q["start"][0], q["end"][0], q["step"][0]), ("1000", "4600", "60s"))
+        row = body["results"]["svc"]["series"][0]
+        self.assertEqual(row["value"], 7.5)
+        self.assertEqual(row["traceIds"], ["abc123"])
+        self.assertEqual(row["labels"], {"resource.service.name": "api", "span.url.full": "https://x.example/v1/run"})
+        self.assertNotIn("secret", json.dumps(body))
+
+    def test_one_failed_query_is_isolated_and_reported_partial(self):
+        def fake(m, u, headers=None, body=None, timeout=None):
+            return (400, {"raw": "compiling query: group by 6 values not supported"}) if "bad" in unquote(u) \
+                else (200, {"series": []})
+        with mock.patch.object(tm, "http_json", side_effect=fake):
+            status, body = self._call(self._args(queries=[
+                {"key": "ok", "query": "{ } | count_over_time()"},
+                {"key": "bad", "query": "{ span.bad = 1 } | count_over_time()"}]))
+        self.assertEqual(status, 200)
+        self.assertEqual(body["results"]["ok"], {"series": [], "collectionStatus": "empty"})
+        self.assertEqual(body["results"]["bad"]["collectionStatus"], "error")
+        self.assertNotIn("compiling", json.dumps(body))  # backend error text is never echoed
+        self.assertEqual(body["collectionStatus"], "partial")
+
+    def test_incomplete_jobs_are_partial(self):
+        with mock.patch.object(tm, "http_json", return_value=(200, {"series": [], "metrics": {"completedJobs": 1, "totalJobs": 2}})):
+            _, body = self._call(self._args())
+        self.assertEqual(body["results"]["svc"]["collectionStatus"], "partial")
+
+    def test_rejects_bad_batches_before_any_request(self):
+        bad = [
+            self._args(queries=[]),
+            self._args(queries=[{"key": f"k{i}", "query": "{ } | count_over_time()"} for i in range(33)]),
+            self._args(queries=[{"key": "a", "query": "{ }"}]),                      # not a metrics query
+            self._args(queries=[{"key": "a", "query": "{ } | rate()"}, {"key": "a", "query": "{ } | rate()"}]),
+            self._args(queries=[{"key": "a b", "query": "{ } | rate()"}]),
+            self._args(start="0", end="20000"),                                       # over 3h
+            self._args(start="4600", end="1000"),
+            self._args(step="abc"),
+        ]
+        with mock.patch.object(tm, "http_json") as http:
+            for args in bad:
+                self.assertEqual(self._call(args)[0], 400, args)
+        http.assert_not_called()
+
+    def test_is_a_read_only_query_tool(self):
+        self.assertIn("tempo_metrics_query", tm._TOOLS)
+
+
 if __name__=="__main__": unittest.main()

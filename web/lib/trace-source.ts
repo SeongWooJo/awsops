@@ -53,6 +53,17 @@ export interface TraceSpan extends TraceIdentity {
   dbName?: string;
   dbHost?: string;
   peerService?: string;
+  /** Peer of a client call (server.address / net.peer.name) and its port. */
+  serverAddress?: string;
+  serverPort?: number;
+  /** AWS SDK calls carry rpc.system = aws-api; S3 calls also name their bucket. */
+  rpcSystem?: string;
+  awsS3Bucket?: string;
+  /** Client URL reduced to a path template: no scheme/host, query or fragment; ID-like segments → {id}. */
+  urlPath?: string;
+  /** Aggregate rows only: evidence for one dependency edge whose spans another row of the same
+   *  source already counts in the service totals (multi-query sources such as the Tempo aggregate). */
+  edgeOnly?: boolean;
   k8sPod?: string;
   k8sDeployment?: string;
   startMs: number;
@@ -201,6 +212,21 @@ export class FakeTraceSource implements TraceSource {
 
 // --- Shared allowlisted OTel metadata ---------------------------------------------------------
 
+// A path segment that names one object rather than a route: UUIDs, numbers, long hex, and
+// mixed letter+digit tokens of 8+ characters (job, endpoint and file IDs).
+const ID_SEGMENT = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\d+|[0-9a-f]{16,}|(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{8,})$/i;
+
+/** URL → route-like path: scheme/host, query string and fragment dropped (they can carry
+ *  signatures or tokens), ID-like segments replaced by {id}, bounded length. */
+export function urlPathTemplate(value: string | undefined): string | undefined {
+  if (!value || /[\u0000-\u001f\u007f]/.test(value)) return undefined;
+  let path = value.split('#', 1)[0].split('?', 1)[0];
+  const origin = /^[a-z][a-z0-9+.-]*:\/\/[^/]*/i.exec(path);
+  if (origin) path = path.slice(origin[0].length);
+  if (!path.startsWith('/')) path = `/${path}`;
+  return path.split('/').map(seg => seg && ID_SEGMENT.test(seg) ? '{id}' : seg).join('/').slice(0, 200);
+}
+
 function identityClaim(value: unknown): string | undefined {
   const claim = text(value);
   return claim && claim.length <= 512 && !/[\u0000-\u001f\u007f]/.test(claim)
@@ -231,11 +257,18 @@ function spanMetadata(out: TraceSpan, resource: Obj, span: Obj): void {
     peerService: text(span['peer.service']),
     messagingSystem: text(span['messaging.system']),
     messagingDestination: text(span['messaging.destination.name']) ?? text(span['messaging.destination']),
+    serverAddress: identityClaim(span['server.address']) ?? identityClaim(span['net.peer.name']),
+    rpcSystem: identityClaim(span['rpc.system']),
+    awsS3Bucket: identityClaim(span['aws.s3.bucket']),
+    urlPath: urlPathTemplate(text(span['url.full']) ?? text(span['http.url']) ?? text(span['url.path'])),
   };
   for (const [key, value] of Object.entries(fields)) if (value !== undefined) Object.assign(out, { [key]: value });
   const address = text(span['server.address']) ?? text(span['net.peer.name']);
   const port = numeric(span['server.port']) ?? numeric(span['net.peer.port']);
-  if (port !== undefined && Number.isInteger(port) && port > 0 && port <= 65535) out.inferencePort = port;
+  if (port !== undefined && Number.isInteger(port) && port > 0 && port <= 65535) {
+    out.inferencePort = port;
+    out.serverPort = port;
+  }
   if (out.messagingSystem && address && port !== undefined
     && Number.isInteger(port) && port > 0 && port <= 65535) {
     out.messagingBroker = `${address.trim().toLowerCase()}:${port}`;
@@ -780,6 +813,258 @@ export class TempoTraceSource implements TraceSource {
     requireEmptyProof(search, items, reasons);
     return { ...readResult(sourceId, window, items, reasons),
       ...(missingChild ? { canSweep: false as const } : {}) };
+  }
+}
+
+// --- Tempo whole-window aggregate (TraceQL metrics) -------------------------------------------
+
+const TEMPO_AGG_STEP_S = 60;
+const TEMPO_AGG_SERVICE_CAP = 25;   // one parent→child pair query per service identity
+const TEMPO_AGG_MESSAGING_CAP = 5;  // messaging systems expanded into producer/consumer queries
+const TEMPO_AGG_BATCH = 32;         // tempo_mcp.MAX_METRICS_QUERIES
+const TEMPO_AGG_PROBE_MS = 10 * 60_000;  // oldest slice checked for metrics coverage
+// Tempo 2.10 groups a metrics query by at most five attributes, so every query keys service
+// identity the same way — service name + deployment environment — and rows land on one node.
+const SVC = 'resource.service.name';
+const ENV = 'resource.deployment.environment.name';
+const ID_BY = `${SVC}, ${ENV}`;
+// TraceQL notes (Tempo 2.10): `!=` never matches a missing attribute and an `||` mixing `= nil`
+// with other comparisons drops matches, so dependency kinds are split into separate queries.
+const TEMPO_AGG_QUERIES: Record<string, string> = {
+  svc: `{ } | count_over_time() by (${ID_BY}, status)`,
+  dur: `{ } | sum_over_time(duration) by (${ID_BY})`,
+  db: `{ kind = client && span.db.system != nil } | count_over_time() by (${ID_BY}, span.db.system, span.db.name, span.server.address)`,
+  msgsys: '{ span.messaging.system != nil } | count_over_time() by (span.messaging.system, kind)',
+  s3: `{ kind = client && span.rpc.system = "aws-api" && span.aws.s3.bucket != nil } | count_over_time() by (${ID_BY}, span.rpc.service, span.aws.s3.bucket, status)`,
+  // Peers without AWS SDK, database, messaging or inference attributes: plain HTTP clients
+  // (rpc.system absent) and non-AWS RPC clients such as gRPC.
+  ext: `{ kind = client && span.server.address != nil && span.db.system = nil && span.messaging.system = nil && span.rpc.system = nil && span.gen_ai.request.model = nil && span.agentcore.runtime.arn = nil } | count_over_time() by (${ID_BY}, span.server.address, span.url.full, status)`,
+  extrpc: `{ kind = client && span.server.address != nil && span.rpc.system != nil && span.rpc.system != "aws-api" && span.db.system = nil && span.messaging.system = nil } | count_over_time() by (${ID_BY}, span.server.address, span.server.port, status)`,
+  peer: '{ kind = client && span.peer.service != nil } | count_over_time() by (span.server.address, span.peer.service)',
+  genai: `{ kind = client && span.gen_ai.request.model != nil } | count_over_time() by (${ID_BY}, span.gen_ai.request.model, span.gen_ai.provider.name, span.server.address)`,
+  bedrock: `{ kind = client && span.aws.bedrock.model_id != nil } | count_over_time() by (${ID_BY}, span.aws.bedrock.model_id, span.rpc.service, span.server.address)`,
+  rtcall: `{ kind = client && span.agentcore.runtime.arn != nil } | count_over_time() by (${ID_BY}, span.agentcore.runtime.arn)`,
+  rthost: `{ resource.agentcore.runtime.arn != nil } | count_over_time() by (${ID_BY}, resource.agentcore.runtime.arn)`,
+};
+
+interface AggSeries { labels: Record<string, string>; value: number; traceIds: string[] }
+interface AggResult { series?: AggSeries[]; collectionStatus?: string }
+
+function traceqlString(value: string): string | undefined {
+  if (value.length > 256 || /[\u0000-\u001f\u007f]/.test(value)) return undefined;
+  return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+/** Tempo reports a missing group-by attribute as the string "nil" (or omits it). */
+function aggLabel(series: AggSeries, key: string): string | undefined {
+  const value = series.labels[key];
+  return typeof value === 'string' && value && value !== 'nil' ? value : undefined;
+}
+function urlPort(url: string | undefined): number | undefined {
+  const match = url ? /^[a-z][a-z0-9+.-]*:\/\/(?:[^/@]*@)?(?:\[[^\]]*\]|[^/:]*):(\d{1,5})(?:\/|$)/i.exec(url) : null;
+  const port = match ? Number(match[1]) : undefined;
+  return port !== undefined && port > 0 && port <= 65535 ? port : undefined;
+}
+
+/** Reads the service map from Tempo as TraceQL-metrics aggregates over the whole window — every
+ *  span is counted inside Tempo — instead of a newest-N trace sample that loses low-volume calls
+ *  behind health-check traffic (the same reason the ClickHouse path aggregates). Service identity
+ *  is service name + deployment environment; Kubernetes workloads and span links are not
+ *  aggregated. A failed metrics read falls back to the sampled reader, disclosed as
+ *  incomplete_collection. Enabled with TEMPO_TRACE_AGGREGATE_ENABLED=true (graph-sources.ts). */
+export class TempoAggregateSource implements TraceSource {
+  constructor(private readonly instanceId: number) {}
+  async available(): Promise<boolean> { return !(await resolveSource('tempo', this.instanceId)).reason; }
+
+  private async sampled(windowMins: number, cap: number, endMs: number): Promise<TraceRead> {
+    const read = await new TempoTraceSource(this.instanceId).recentSpans(windowMins, cap, endMs);
+    if (read.status === 'error' || read.status === 'unavailable') return read;
+    const reasons = read.reasons.includes('incomplete_collection') ? read.reasons : [...read.reasons, 'incomplete_collection'];
+    return { ...read, reasons, status: 'partial' };
+  }
+
+  private async run(connConfig: ConnConfig | undefined, queries: Record<string, string>, window: ReadWindow) {
+    const entries = Object.entries(queries).map(([key, query]) => ({ key, query }));
+    const merged: Record<string, AggResult> = {};
+    for (let i = 0; i < entries.length; i += TEMPO_AGG_BATCH) {
+      const payload = await invokeMcpLambdaTool({
+        kind: 'tempo', tool: 'tempo_metrics_query', connConfig,
+        args: { start: Math.floor(window.windowStartMs / 1000), end: Math.floor(window.windowEndMs / 1000),
+          step: TEMPO_AGG_STEP_S, queries: entries.slice(i, i + TEMPO_AGG_BATCH) },
+      });
+      const results = object(object(payload)?.results);
+      if (!results) return undefined;
+      Object.assign(merged, results);
+    }
+    return merged;
+  }
+
+  /** TraceQL metrics only reach data Tempo can read for metrics: without the local-blocks
+   *  processor's flush_to_storage, that is the recent in-memory blocks (about 30 minutes). When the
+   *  window's oldest slice has traces in search but no spans in metrics, the counts cover only part
+   *  of the window. */
+  private async coversWindow(connConfig: ConnConfig | undefined, window: ReadWindow): Promise<boolean> {
+    const probe = { windowStartMs: window.windowStartMs,
+      windowEndMs: Math.min(window.windowEndMs, window.windowStartMs + TEMPO_AGG_PROBE_MS) };
+    try {
+      const [metrics, search] = await Promise.all([
+        this.run(connConfig, { cov: '{ } | count_over_time()' }, probe),
+        invokeMcpLambdaTool({ kind: 'tempo', tool: 'tempo_search', connConfig, args: { query: '{}', limit: 1,
+          start: Math.floor(probe.windowStartMs / 1000), end: Math.floor(probe.windowEndMs / 1000) } }),
+      ]);
+      const counted = (metrics?.cov?.series ?? []).some(s => typeof s?.value === 'number' && s.value > 0);
+      const traces = object(search)?.traces;
+      return counted || (Array.isArray(traces) && traces.length === 0);
+    } catch {
+      return false;
+    }
+  }
+
+  async recentSpans(windowMins: number, cap: number, endMs = Date.now()): Promise<TraceRead> {
+    const window = readWindow(windowMins, endMs);
+    const { sourceId, connConfig, reason } = await resolveSource('tempo', this.instanceId);
+    if (reason) return readResult(sourceId, window, [], [reason], reason === 'missing_configuration' ? 'unavailable' : 'error');
+    if (!validWindow(window) || !Number.isFinite(cap)) return readResult(sourceId, window, [], ['invalid_request']);
+    const limit = Math.max(0, Math.floor(cap));
+    if (!limit) return readResult(sourceId, window, [], ['cap_reached']);
+    let first: Record<string, AggResult> | undefined;
+    try { first = await this.run(connConfig, TEMPO_AGG_QUERIES, window); } catch { return this.sampled(windowMins, cap, endMs); }
+    // Service totals are the backbone of the window; without them nothing is proven.
+    if (!first || !Array.isArray(first.svc?.series)) return this.sampled(windowMins, cap, endMs);
+
+    const reasons: Reason[] = [];
+    if (!(await this.coversWindow(connConfig, window))) reasons.push('incomplete_collection');
+    const seriesOf = (result: AggResult | undefined): AggSeries[] => {
+      if (!result || !Array.isArray(result.series)) { reasons.push('incomplete_collection'); return []; }
+      if (result.collectionStatus !== 'ok' && result.collectionStatus !== 'empty') reasons.push('incomplete_collection');
+      return result.series.filter((s): s is AggSeries => !!object(s) && !!object(s.labels)
+        && typeof s.value === 'number' && Number.isFinite(s.value) && s.value > 0);
+    };
+    const items: TraceSpan[] = [];
+    let n = 0;
+    const row = (s: AggSeries, kind: string, extra: Partial<TraceSpan> = {}): TraceSpan | undefined => {
+      const service = aggLabel(s, SVC);
+      const weight = Math.round(s.value);
+      if (!service || weight <= 0) return undefined;
+      n += 1;
+      const environment = aggLabel(s, ENV);
+      const traceId = Array.isArray(s.traceIds) ? s.traceIds.find(t => typeof t === 'string' && /^[0-9a-f]+$/i.test(t)) : undefined;
+      const item: TraceSpan = {
+        traceId: traceId ?? `aggregate-${n}`, spanId: `aggregate-${n}`, service, kind, sourceId, weight,
+        startMs: window.windowEndMs, firstStartMs: window.windowStartMs, durationMs: 0,
+        ...(environment ? { environment } : {}),
+      };
+      for (const [key, value] of Object.entries(extra)) if (value !== undefined) Object.assign(item, { [key]: value });
+      return item;
+    };
+    const push = (item: TraceSpan | undefined) => { if (item) items.push(item); };
+    const identityKey = (s: AggSeries) => JSON.stringify([aggLabel(s, SVC) ?? '', aggLabel(s, ENV) ?? '']);
+
+    // Service rows carry the span totals; every other row is edge evidence (edgeOnly).
+    const firstRow = new Map<string, TraceSpan>();
+    const identities = new Map<string, { service: string; environment?: string }>();
+    for (const s of seriesOf(first.svc)) {
+      const item = row(s, 'INTERNAL', { status: spanStatus(aggLabel(s, 'status')) });
+      if (!item) continue;
+      items.push(item);
+      if (!firstRow.has(identityKey(s))) firstRow.set(identityKey(s), item);
+      identities.set(identityKey(s), { service: item.service, environment: item.environment });
+    }
+    for (const s of seriesOf(first.dur)) {
+      const target = firstRow.get(identityKey(s));
+      if (target) target.durationMs = Math.round(s.value * 1000);  // Tempo reports seconds
+    }
+    for (const s of seriesOf(first.db)) push(row(s, 'CLIENT', { edgeOnly: true,
+      dbSystem: aggLabel(s, 'span.db.system'), dbName: aggLabel(s, 'span.db.name'),
+      dbHost: aggLabel(s, 'span.server.address'), serverAddress: aggLabel(s, 'span.server.address') }));
+    for (const s of seriesOf(first.s3)) push(row(s, 'CLIENT', { edgeOnly: true, rpcSystem: 'aws-api',
+      rpcService: aggLabel(s, 'span.rpc.service'), awsS3Bucket: aggLabel(s, 'span.aws.s3.bucket'),
+      status: spanStatus(aggLabel(s, 'status')) }));
+    const peers = new Map<string, string>();
+    for (const s of seriesOf(first.peer)) {
+      const host = aggLabel(s, 'span.server.address'), peer = aggLabel(s, 'span.peer.service');
+      if (host && peer && !peers.has(host)) peers.set(host, peer);
+    }
+    for (const s of seriesOf(first.ext)) {
+      const host = aggLabel(s, 'span.server.address'), url = aggLabel(s, 'span.url.full');
+      push(row(s, 'CLIENT', { edgeOnly: true, serverAddress: host, serverPort: urlPort(url),
+        urlPath: urlPathTemplate(url), peerService: host ? peers.get(host) : undefined,
+        status: spanStatus(aggLabel(s, 'status')) }));
+    }
+    for (const s of seriesOf(first.extrpc)) {
+      const host = aggLabel(s, 'span.server.address'), port = numeric(aggLabel(s, 'span.server.port'));
+      push(row(s, 'CLIENT', { edgeOnly: true, serverAddress: host, rpcSystem: 'rpc',
+        serverPort: port !== undefined && Number.isInteger(port) && port > 0 && port <= 65535 ? port : undefined,
+        peerService: host ? peers.get(host) : undefined, status: spanStatus(aggLabel(s, 'status')) }));
+    }
+    for (const s of seriesOf(first.genai)) push(row(s, 'CLIENT', { edgeOnly: true,
+      genAiModel: aggLabel(s, 'span.gen_ai.request.model'), genAiProvider: aggLabel(s, 'span.gen_ai.provider.name'),
+      inferenceEndpoint: aggLabel(s, 'span.server.address') }));
+    for (const s of seriesOf(first.bedrock)) push(row(s, 'CLIENT', { edgeOnly: true,
+      genAiModel: aggLabel(s, 'span.aws.bedrock.model_id'), rpcService: aggLabel(s, 'span.rpc.service'),
+      inferenceEndpoint: aggLabel(s, 'span.server.address') }));
+    for (const s of seriesOf(first.rtcall)) push(row(s, 'CLIENT', { edgeOnly: true,
+      runtimeArn: aggLabel(s, 'span.agentcore.runtime.arn') }));
+    for (const s of seriesOf(first.rthost)) push(row(s, 'INTERNAL', { edgeOnly: true,
+      runtimeResourceArn: aggLabel(s, 'resource.agentcore.runtime.arn') }));
+
+    // Second pass: messaging systems need their own producer/consumer queries (broker address and
+    // port fill the five group-by slots), and parent→child service pairs need one query per parent.
+    const systems = [...new Set(seriesOf(first.msgsys)
+      .filter(s => ['producer', 'consumer'].includes(aggLabel(s, 'kind') ?? ''))
+      .map(s => aggLabel(s, 'span.messaging.system')).filter((v): v is string => !!v))];
+    const parents = [...identities.values()];
+    if (systems.length > TEMPO_AGG_MESSAGING_CAP || parents.length > TEMPO_AGG_SERVICE_CAP) reasons.push('cap_reached');
+    const second: Record<string, string> = {};
+    const systemOf = new Map<string, string>();
+    systems.slice(0, TEMPO_AGG_MESSAGING_CAP).forEach((system, i) => {
+      const q = traceqlString(system);
+      if (!q) return;
+      for (const [prefix, kind] of [['msgp', 'producer'], ['msgc', 'consumer']] as const) {
+        second[`${prefix}${i}`] = `{ kind = ${kind} && span.messaging.system = ${q} } | count_over_time() by (${ID_BY}, span.messaging.destination.name, span.server.address, span.server.port)`;
+        systemOf.set(`${prefix}${i}`, system);
+      }
+    });
+    const parentOf = new Map<string, { service: string; environment?: string }>();
+    parents.slice(0, TEMPO_AGG_SERVICE_CAP).forEach((parent, i) => {
+      const service = traceqlString(parent.service);
+      const environment = parent.environment === undefined ? 'nil' : traceqlString(parent.environment);
+      if (!service || !environment) return;
+      second[`pair${i}`] = `{ ${SVC} = ${service} && ${ENV} = ${environment} } > { ${SVC} != ${service} } | count_over_time() by (${ID_BY})`;
+      parentOf.set(`pair${i}`, parent);
+    });
+    const calls: ServiceGraphCall[] = [];
+    if (Object.keys(second).length) {
+      let more: Record<string, AggResult> | undefined;
+      try { more = await this.run(connConfig, second, window); } catch { more = undefined; }
+      if (!more) reasons.push('incomplete_collection');
+      else {
+        for (const [key, system] of systemOf) {
+          for (const s of seriesOf(more[key])) {
+            const address = aggLabel(s, 'span.server.address')?.trim().toLowerCase();
+            const port = numeric(aggLabel(s, 'span.server.port'));
+            push(row(s, key.startsWith('msgp') ? 'PRODUCER' : 'CONSUMER', { edgeOnly: true,
+              messagingSystem: system, messagingDestination: aggLabel(s, 'span.messaging.destination.name'),
+              messagingBroker: address && port !== undefined && Number.isInteger(port) && port > 0 && port <= 65535
+                ? `${address}:${port}` : undefined }));
+          }
+        }
+        for (const [key, parent] of parentOf) {
+          for (const s of seriesOf(more[key])) {
+            const child = aggLabel(s, SVC), childEnvironment = aggLabel(s, ENV);
+            const count = Math.round(s.value);
+            if (!child || count <= 0) continue;
+            calls.push({ client: parent.service, server: child, count, evidence: 'trace', rel: 'calls',
+              clientIdentity: { sourceId, ...(parent.environment ? { environment: parent.environment } : {}) },
+              serverIdentity: { sourceId, ...(childEnvironment ? { environment: childEnvironment } : {}) } });
+          }
+        }
+      }
+    }
+    if (items.length > limit) reasons.push('cap_reached');
+    const bounded = items.slice(0, limit);
+    if (!bounded.length && !reasons.length && first.svc?.collectionStatus !== 'empty'
+        && first.svc?.collectionStatus !== 'ok') reasons.push('empty_not_confirmed');
+    return { ...readResult(sourceId, window, bounded, reasons), calls };
   }
 }
 

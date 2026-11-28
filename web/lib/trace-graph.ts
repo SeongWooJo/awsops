@@ -137,6 +137,31 @@ function observedInstanceDatabasePair(
   };
 }
 
+// --- Dependencies outside the traced services (S3 buckets, external services) -----------------
+const EXTERNAL_PATH_CAP = 10;          // paths shown per external node
+const EXTERNAL_PATH_TRACK_CAP = 200;   // distinct paths counted per node before new ones are dropped
+// Exporting telemetry to a collector is the pipeline itself, not an application dependency.
+const OTLP_EXPORT_PATH = /^\/v1\/(?:traces|metrics|logs)$/;
+const S3_BUCKET = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
+
+/** The peer of an outbound call that no other rule identifies, or undefined when the address is
+ *  local to the caller (loopback, link-local instance metadata) or the call exports telemetry. */
+function externalPeer(span: TraceSpan): { host: string; port: number | null } | undefined {
+  const raw = span.serverAddress?.trim().toLowerCase().replace(/\.$/, '');
+  if (!raw || raw.length > 253 || /[\s/@]/.test(raw)) return undefined;
+  const host = raw.replace(/^\[(.*)\]$/, '$1');
+  if (host === 'localhost' || host === '0.0.0.0' || host === '::1' || /^127\./.test(host)
+    || /^169\.254\./.test(host) || /^fe[89ab][0-9a-f]:/.test(host)) return undefined;
+  if (span.urlPath && OTLP_EXPORT_PATH.test(span.urlPath)) return undefined;
+  const port = span.serverPort && span.serverPort !== 80 && span.serverPort !== 443 ? span.serverPort : null;
+  return { host, port };
+}
+
+function countDependency(node: TraceNode, span: TraceSpan, weight: number): void {
+  node.meta.spanCount = Number(node.meta.spanCount ?? 0) + weight;
+  if (span.status === 'error') node.meta.errorSpanCount = Number(node.meta.errorSpanCount ?? 0) + weight;
+}
+
 /** A dependency graph from sampled spans, source-aggregated span rows and metric calls.
  *  Counts describe evidence, never a probability of correctness. */
 export function buildTraceGraph(
@@ -144,9 +169,15 @@ export function buildTraceGraph(
   metricCalls: ServiceGraphCall[],
   infraNodes: InfraNodeLike[],
   trustedHostAccountId?: string,
+  inventory: { s3Buckets?: ReadonlySet<string> } = {},
 ) {
   const nodes = new Map<string, TraceNode>();
   const edges = new Map<string, TraceEdge>();
+  const externalPaths = new Map<string, Map<string, { count: number; errors: number }>>();
+  // Inventory binding is only safe for host-scoped observations (same rule as databases below).
+  const hostScoped = (span: TraceSpan) => !span.accountId || span.accountId === 'self'
+    || (trustedHostAccountId !== undefined && /^\d{12}$/.test(trustedHostAccountId)
+      && span.accountId === trustedHostAccountId);
   let orphanSpans = 0;
   let invalidSpans = 0;
   let unresolvedMessaging = 0;
@@ -202,12 +233,17 @@ export function buildTraceGraph(
     const w = Number.isSafeInteger(span.weight) && span.weight! > 0 ? span.weight! : 1;
     const sid = serviceNode(span.service, span);
     const meta = nodes.get(sid)!.meta;
-    meta.spanCount = Number(meta.spanCount) + w;
-    if (span.status === 'error') meta.errorSpanCount = Number(meta.errorSpanCount) + w;
-    if (!span.status || span.status === 'unset') meta.unknownStatusSpanCount = Number(meta.unknownStatusSpanCount) + w;
-    meta.sampledDurationMs = Number(meta.sampledDurationMs) + Math.max(0, Number(span.durationMs) || 0);
-    const traceIds = meta.traceIds as string[];
-    if (traceIds.length < 20 && !traceIds.includes(span.traceId)) traceIds.push(span.traceId);
+    // Edge-only aggregate rows are already counted in the service totals by another row.
+    if (!span.edgeOnly) {
+      meta.spanCount = Number(meta.spanCount) + w;
+      if (span.status === 'error') meta.errorSpanCount = Number(meta.errorSpanCount) + w;
+      if (!span.status || span.status === 'unset') meta.unknownStatusSpanCount = Number(meta.unknownStatusSpanCount) + w;
+      meta.sampledDurationMs = Number(meta.sampledDurationMs) + Math.max(0, Number(span.durationMs) || 0);
+      const traceIds = meta.traceIds as string[];
+      if (traceIds.length < 20 && !traceIds.includes(span.traceId) && !span.traceId.startsWith('aggregate-')) {
+        traceIds.push(span.traceId);
+      }
+    }
 
     const hostRuntime = reportingRuntime(span);
     if (hostRuntime) edge(runtimeNode(hostRuntime, span), sid, 'hosts', w);
@@ -222,6 +258,45 @@ export function buildTraceGraph(
       if (!nodes.has(id)) nodes.set(id, { id, kind: 'model', label: model.model,
         meta: { ...model, sourceId: span.sourceId ?? null, environment: span.environment ?? null } });
       edge(sid, id, 'calls', w);
+    }
+    if (span.kind === 'CLIENT' && !span.dbSystem && !span.messagingSystem && !model && !targetRuntime) {
+      if (span.rpcSystem === 'aws-api') {
+        // AWS SDK call. S3 names its bucket, which binds to the inventory. Other AWS services are
+        // not drawn: an AWS endpoint is not an external peer, and queues come from messaging spans.
+        const bucket = span.rpcService === 'S3' ? span.awsS3Bucket?.trim().toLowerCase() : undefined;
+        if (bucket && S3_BUCKET.test(bucket)) {
+          const id = nodeId('s3', resourceScope(span), bucket);
+          const inInventory = hostScoped(span) && inventory.s3Buckets?.has(bucket);
+          if (!nodes.has(id)) nodes.set(id, { id, kind: 's3', label: bucket, meta: {
+            bucket, sourceId: span.sourceId ?? null, environment: span.environment ?? null,
+            spanCount: 0, errorSpanCount: 0, ...(inInventory ? { inventory_ref: `s3:${bucket}` } : {}) } });
+          countDependency(nodes.get(id)!, span, w);
+          edge(sid, id, 'calls', w);
+        }
+      } else {
+        // Anything else the caller reaches by address is an external service, one node per host.
+        const peer = externalPeer(span);
+        if (peer) {
+          const id = nodeId('external', resourceScope(span), JSON.stringify([peer.host, peer.port]));
+          if (!nodes.has(id)) nodes.set(id, { id, kind: 'external',
+            label: (span.peerService ?? (peer.port ? `${peer.host}:${peer.port}` : peer.host)).slice(0, 240),
+            meta: { host: peer.host, port: peer.port, peerService: span.peerService ?? null,
+              sourceId: span.sourceId ?? null, environment: span.environment ?? null,
+              spanCount: 0, errorSpanCount: 0 } });
+          countDependency(nodes.get(id)!, span, w);
+          if (span.urlPath) {
+            const paths = externalPaths.get(id) ?? new Map<string, { count: number; errors: number }>();
+            externalPaths.set(id, paths);
+            const entry = paths.get(span.urlPath) ?? (paths.size < EXTERNAL_PATH_TRACK_CAP ? { count: 0, errors: 0 } : undefined);
+            if (entry) {
+              entry.count += w;
+              if (span.status === 'error') entry.errors += w;
+              paths.set(span.urlPath, entry);
+            }
+          }
+          edge(sid, id, 'calls', w);
+        }
+      }
     }
     if (span.parentSpanId) {
       const parent = byId.get(spanKey(span.sourceId, span.traceId, span.parentSpanId));
@@ -335,6 +410,12 @@ export function buildTraceGraph(
       if (span.kind === 'PRODUCER') edge(sid, id, 'publishes', w);
       if (span.kind === 'CONSUMER') edge(id, sid, 'consumes', w);
     }
+  }
+  for (const [id, paths] of externalPaths) {
+    const ranked = [...paths].sort((a, b) => b[1].count - a[1].count || a[0].localeCompare(b[0]));
+    const meta = nodes.get(id)!.meta;
+    meta.paths = ranked.slice(0, EXTERNAL_PATH_CAP).map(([path, { count, errors }]) => ({ path, count, errors }));
+    if (ranked.length > EXTERNAL_PATH_CAP) meta.pathsOmitted = ranked.length - EXTERNAL_PATH_CAP;
   }
   // Metric sources contribute service→service calls only. Tempo marks rows whose server is a
   // database or queue (its label is a db.name or destination, not a service) or whose other side

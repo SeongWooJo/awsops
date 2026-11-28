@@ -175,6 +175,9 @@ _TRACE_ATTRIBUTES = {
     "k8s.cluster.name", "k8s.pod.name", "k8s.deployment.name", "db.system", "db.name",
     "server.address", "server.port", "net.peer.name", "net.peer.port", "peer.service",
     "messaging.system", "messaging.destination.name", "messaging.destination",
+    # Service-map dependency kinds: AWS SDK calls (S3 bucket) and external HTTP peers. URLs are
+    # reduced to their path by the web reader; query strings are never stored.
+    "rpc.system", "rpc.service", "aws.s3.bucket", "url.full", "url.path", "http.url",
 } | _TRACE_INSTANCE_ATTRIBUTES
 
 
@@ -198,6 +201,13 @@ def _trace_attributes(value):
                 if (isinstance(claim, str) and 0 < len(claim) <= 512
                         and claim.strip() and not any(ord(char) < 32 or ord(char) == 127 for char in claim)):
                     selected[entry["key"]] = {"key": entry["key"], "value": {"stringValue": claim.strip()}}
+            elif entry["key"] in ("url.full", "http.url"):
+                url = entry["value"].get("stringValue")
+                selected.pop(entry["key"], None)
+                if isinstance(url, str) and url:
+                    # Path only: query strings and fragments can carry signatures or tokens.
+                    selected[entry["key"]] = {"key": entry["key"], "value": {
+                        "stringValue": url.split("#", 1)[0].split("?", 1)[0][:2048]}}
             else:
                 selected[entry["key"]] = entry  # Preserve last-value identity semantics, never shorten IDs.
     return list(selected.values())
@@ -548,9 +558,131 @@ def tempo_schema(args):
         body["truncated"] = True
 
 
+# --- TraceQL metrics (whole-window aggregates for the service map) ------------------------------
+# Counts are computed inside Tempo over the whole window, so low-volume calls are not lost behind
+# health-check traffic the way a newest-N trace sample loses them. Tempo bounds these queries
+# itself (range <= query_frontend metrics max_duration, by() <= 5 attributes in 2.10).
+MAX_METRICS_QUERIES = 32
+MAX_METRICS_RANGE_S = 3 * 3600
+MAX_METRICS_SERIES = 1000
+MAX_METRICS_QUERY_CHARS = 2000
+MAX_METRICS_EXEMPLARS = 3
+_METRICS_KEY = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+# URL labels keep scheme, host and path only: query strings and fragments can carry signatures or
+# tokens, so they never leave the connector.
+_URL_LABELS = {"url.full", "http.url", "span.url.full", "span.http.url"}
+
+
+def _metrics_label_value(key, value):
+    if not isinstance(value, dict) or not value:
+        return None
+    scalar = next(iter(value.values()))
+    if not isinstance(scalar, (str, int, float, bool)):
+        return None
+    text = str(scalar)
+    if key in _URL_LABELS:
+        text = text.split("#", 1)[0].split("?", 1)[0]
+    return text[:512] if text and not any(ord(c) < 32 or ord(c) == 127 for c in text) else None
+
+
+def _metrics_series(data):
+    """Normalize a query_range response → (series, state). Never echoes raw backend errors."""
+    if not isinstance(data, dict) or "raw" in data or data.get("status") == "error" or data.get("error"):
+        return None, "error"
+    raw = data.get("series", [])
+    if raw is None:
+        raw = []
+    if not isinstance(raw, list):
+        return None, "unknown"
+    out, state = [], "ok"
+    for entry in raw[:MAX_METRICS_SERIES]:
+        if not isinstance(entry, dict) or not isinstance(entry.get("labels", []), list):
+            return None, "unknown"
+        labels = {}
+        for label in entry.get("labels") or []:
+            key = label.get("key") if isinstance(label, dict) else None
+            if not isinstance(key, str) or key == "__name__":
+                continue
+            value = _metrics_label_value(key, label.get("value"))
+            if value is not None:
+                labels[key] = value
+        total = 0.0
+        for sample in entry.get("samples") or []:
+            v = sample.get("value", 0) if isinstance(sample, dict) else None
+            try:
+                total += float(v or 0)
+            except (TypeError, ValueError):
+                return None, "unknown"
+        traces = []
+        for exemplar in entry.get("exemplars") or []:
+            for label in (exemplar.get("labels") or []) if isinstance(exemplar, dict) else []:
+                if isinstance(label, dict) and label.get("key") == "trace:id":
+                    tid = _metrics_label_value("trace:id", label.get("value"))
+                    if tid and _HEX.fullmatch(tid) and tid not in traces:
+                        traces.append(tid)
+            if len(traces) >= MAX_METRICS_EXEMPLARS:
+                break
+        out.append({"labels": labels, "value": total, "traceIds": traces})
+    if len(raw) > MAX_METRICS_SERIES:
+        state = "partial"
+    metrics = data.get("metrics")
+    if isinstance(metrics, dict):
+        try:
+            completed, total_jobs = int(metrics.get("completedJobs", 0)), int(metrics.get("totalJobs", 0))
+        except (TypeError, ValueError):
+            return out, "unknown"
+        if total_jobs > 0 and completed < total_jobs:
+            state = "partial"
+    return out, state if out or state != "ok" else "empty"
+
+
+def tempo_metrics_query(args):
+    """Run up to MAX_METRICS_QUERIES TraceQL metrics queries over one window (one invoke).
+
+    args: {queries: [{key, query}], start, end, step}. Each result is {series:[{labels, value,
+    traceIds}], collectionStatus}; `value` is the sum of the series' samples over the window."""
+    queries = args.get("queries")
+    if not isinstance(queries, list) or not 1 <= len(queries) <= MAX_METRICS_QUERIES:
+        return err(f"queries must be a list of 1-{MAX_METRICS_QUERIES} entries")
+    seen = set()
+    for q in queries:
+        if (not isinstance(q, dict) or not isinstance(q.get("key"), str) or not _METRICS_KEY.match(q["key"])
+                or q["key"] in seen or not isinstance(q.get("query"), str) or not q["query"].strip()
+                or len(q["query"]) > MAX_METRICS_QUERY_CHARS or "|" not in q["query"]):
+            return err("each query needs a unique key and a TraceQL metrics query")
+        seen.add(q["key"])
+    start, end = _parse_time_s(args.get("start"), 3600), _parse_time_s(args.get("end"))
+    try:
+        start_i, end_i, step = int(start), int(end), int(str(args.get("step", 60)).rstrip("s"))
+    except ValueError:
+        return err("start/end must be unix seconds and step an integer number of seconds")
+    if not 0 < end_i - start_i <= MAX_METRICS_RANGE_S or not 1 <= step <= MAX_METRICS_RANGE_S:
+        return err(f"window must be 1s-{MAX_METRICS_RANGE_S}s and step 1s-{MAX_METRICS_RANGE_S}s")
+    creds = _ds()
+    results, states = {}, []
+    for q in queries:
+        try:
+            data = _get(creds, "/api/metrics/query_range",
+                        {"q": q["query"], "start": str(start_i), "end": str(end_i), "step": f"{step}s"})
+            series, state = _metrics_series(data)
+        except _ApiError:
+            series, state = None, "error"
+        results[q["key"]] = ({"series": series, "collectionStatus": state} if series is not None
+                             else {"error": "Tempo metrics query failed", "collectionStatus": state})
+        states.append(state)
+    overall = ("error" if all(s == "error" for s in states) else
+               "partial" if any(s in ("error", "partial", "unknown") for s in states) else
+               "ok" if any(s == "ok" for s in states) else "empty")
+    payload, truncated = _byte_bound({"results": results})
+    if truncated:
+        return ok({**payload, "collectionStatus": "partial"})
+    return ok({**payload, "collectionStatus": overall})
+
+
 _TOOLS = {
     "tempo_search": tempo_search, "tempo_get_trace": tempo_get_trace,
     "tempo_search_tags": tempo_search_tags, "tempo_tag_values": tempo_tag_values, "tempo_schema": tempo_schema,
+    "tempo_metrics_query": tempo_metrics_query,
 }
 
 

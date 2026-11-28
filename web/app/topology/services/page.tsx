@@ -28,7 +28,12 @@ const COLORS: Record<string, [string, string, string]> = {
   queue: ['#4D906C', '#E9F5EE', '#0E2E1C'],
   runtime: ['#7053B5', '#EFE9FF', '#26183E'],
   model: ['#B76A32', '#FFF0E2', '#3B2414'],
+  s3: ['#2F8A84', '#E4F4F2', '#0E2A28'],
+  external: ['#7A8592', '#EEF1F4', '#1F262D'],
 };
+interface PathCount { path: string; count: number; errors: number }
+const pathCounts = (value: unknown): PathCount[] => Array.isArray(value)
+  ? value.filter((p): p is PathCount => !!p && typeof p.path === 'string' && typeof p.count === 'number') : [];
 const HEIGHT = 76, QUEUE_HEIGHT = 144;
 const isClaim = (kind: string | undefined) => ['queue', 'runtime', 'model'].includes(kind ?? '');
 const relLabel: Record<string, string> = {
@@ -98,6 +103,7 @@ function HostServiceMap() {
   }, [overview, matches, query, focusId, showAll]);
   const visible = useMemo(() => boundGraphDisplay(eligible, focusId ? [focusId] : []), [eligible, focusId]);
   const viewport = useGraphViewport(visible.nodes, visible.edges);
+  const kindName = (kind: string) => kind === 'external' ? tt('외부 서비스') : kind === 's3' ? 'S3' : kind;
   const { nodes, edges } = useMemo(() => {
     const kinds = new Map(visible.nodes.map(n => [n.id, n.kind]));
     const pos = new Map(layoutFlow(visible, { rankdir: viewport.vertical ? 'TB' : 'LR', nodeSize: id => ({
@@ -109,9 +115,9 @@ function HostServiceMap() {
       const source = text(n.meta?.sourceId);
       return {
         id: n.id, position: pos.get(n.id) ?? { x: 0, y: 0 },
-        data: { label: <div className="nodrag nowheel text-left" title={`${n.kind}: ${n.label}\n${context}\n${source}`}
+        data: { label: <div className="nodrag nowheel text-left" title={`${kindName(n.kind)}: ${n.label}\n${context}\n${source}`}
           style={{ maxHeight: (isClaim(n.kind) ? QUEUE_HEIGHT : HEIGHT) - 18, overflowY: 'auto' }}>
-          <div className="truncate text-[13px] font-semibold">{n.kind}: {n.label}</div>
+          <div className="truncate text-[13px] font-semibold">{kindName(n.kind)}: {n.label}</div>
           <div className="mt-1 truncate text-[10px] opacity-75">{context}</div>
           {source && <div className="truncate text-[10px] opacity-75" title={source}>sourceId: {source}</div>}
           {isClaim(n.kind) && <div className="mt-1 text-[10px]" style={{ overflowWrap: 'anywhere' }}>
@@ -137,6 +143,7 @@ function HostServiceMap() {
     return { nodes, edges };
   }, [visible, dark, focusId, tt, viewport.vertical]);
   const focus = (id: string) => { setSelectedId(id); setQuery(''); setShowAll(false); };
+  const selectedPaths = selected?.kind === 'external' ? pathCounts(selected.meta?.paths) : [];
 
   return (
     <div className="flex h-full min-w-0 flex-col overflow-y-auto">
@@ -201,7 +208,7 @@ function HostServiceMap() {
         </div>
       </div>
       {selected && <details className="shrink-0 border-t border-ink-100 bg-card px-4 py-2 text-xs">
-        <summary className="cursor-pointer font-medium">{tt('선택한 리소스 상세')} · {selected.kind}: {selected.label}</summary>
+        <summary className="cursor-pointer font-medium">{tt('선택한 리소스 상세')} · {kindName(selected.kind)}: {selected.label}</summary>
         {measures && <dl className="flex flex-wrap gap-x-5 pt-2">
           {measures.errorFraction !== null && <div><dt>{tt('상태가 확인된 스팬 중 오류')}</dt>
             <dd>{measures.errors} / {measures.knownStatus} ({(100 * measures.errorFraction).toFixed(1)}%)</dd></div>}
@@ -210,11 +217,23 @@ function HostServiceMap() {
         </dl>}
         {isClaim(selected.kind) && <p className="pt-2">{tt('Telemetry claim · AWS identity unverified')}</p>}
         <dl className="grid max-h-40 grid-cols-[auto_1fr] gap-x-4 gap-y-1 overflow-y-auto pt-2">
-          {['environment','cluster','namespace','sourceId','host','system','broker','destination','arn','provider','model','endpoint','port','identityProvenance','deployment','pods','spanCount','errorSpanCount','unknownStatusSpanCount','claimedAccountId','claimedRegion'].map(key =>
+          {['environment','cluster','namespace','sourceId','host','bucket','peerService','system','broker','destination','arn','provider','model','endpoint','port','identityProvenance','deployment','pods','spanCount','errorSpanCount','unknownStatusSpanCount','claimedAccountId','claimedRegion'].map(key =>
             selected.meta?.[key] != null ? <div key={key} className="contents"><dt className="text-ink-500">{key}</dt><dd className="break-all">{String(selected.meta[key])}</dd></div> : null)}
         </dl>
         {/* A claimed queue ARN is never an inventory bridge. */}
         {selected.kind === 'db' && text(selected.meta?.infra_ref) && <Link className="mt-2 inline-block text-brand-700" href={`/topology/resource/${encodeURIComponent(text(selected.meta?.infra_ref))}`}>{tt('인프라 리소스 보기 →')}</Link>}
+        {selectedPaths.length > 0 && <div className="pt-2">
+          <div className="text-ink-500">{tt('최근 1시간 호출 경로 (쿼리 문자열 제외, ID는 {id})')}</div>
+          <ul className="mt-1 max-h-40 overflow-y-auto">
+            {selectedPaths.map(p => <li key={p.path} className="break-all">
+              <code>{p.path}</code> · {p.count.toLocaleString()}{p.errors > 0 && <span className="text-red-700"> · {tt('오류')} {p.errors.toLocaleString()}</span>}
+            </li>)}
+          </ul>
+          {Number(selected.meta?.pathsOmitted) > 0 && <p className="text-ink-500">+{String(selected.meta?.pathsOmitted)}</p>}
+        </div>}
+        {selected.kind === 's3' && (text(selected.meta?.inventory_ref)
+          ? <Link className="mt-2 inline-block text-brand-700" href="/inventory/s3">{tt('인벤토리의 S3 버킷 보기 →')}</Link>
+          : <p className="pt-2 text-ink-500">{tt('호스트 인벤토리에서 찾지 못한 버킷입니다 (다른 계정이거나 아직 동기화되지 않음).')}</p>)}
         {selected.kind === 'workload' && text(selected.meta?.cluster) && <Link className="mt-2 inline-block text-brand-700" href={`/topology?view=flow&cluster=${encodeURIComponent(`eks:${text(selected.meta?.cluster)}`)}`}>{tt('클러스터 요청 흐름 →')}</Link>}
       </details>}
     </div>

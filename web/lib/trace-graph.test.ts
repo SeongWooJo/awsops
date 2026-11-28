@@ -325,3 +325,61 @@ describe('Aurora cluster and RDS Proxy endpoint binding', () => {
       expect(pairs.map(pair => pair.database_ref)).toEqual([ref]);
     });
 });
+
+describe('dependencies outside the traced services (S3, external services)', () => {
+  const client = (over: Partial<TraceSpan>): TraceSpan => ({
+    traceId: 't', spanId: Math.random().toString(16).slice(2), service: 'api', kind: 'CLIENT',
+    startMs: 1, durationMs: 1, sourceId: 'tempo:1', environment: 'prod', ...over,
+  });
+
+  it('draws an S3 AWS SDK call as a bucket node bound to the host inventory', () => {
+    const graph = buildTraceGraph([
+      client({ rpcSystem: 'aws-api', rpcService: 'S3', awsS3Bucket: 'Media-Bucket', weight: 3 }),
+      client({ rpcSystem: 'aws-api', rpcService: 'S3', awsS3Bucket: 'media-bucket', status: 'error' }),
+      client({ rpcSystem: 'aws-api', rpcService: 'S3', awsS3Bucket: 'not-in-inventory' }),
+      client({ rpcSystem: 'aws-api', rpcService: 'Sqs', serverAddress: 'sqs.ap-northeast-2.amazonaws.com' }),
+    ], [], [], account, { s3Buckets: new Set(['media-bucket']) });
+    const buckets = graph.nodes.filter(n => n.kind === 's3');
+    expect(buckets.map(n => n.label).sort()).toEqual(['media-bucket', 'not-in-inventory']);
+    const media = buckets.find(n => n.label === 'media-bucket')!;
+    expect(media.meta).toMatchObject({ bucket: 'media-bucket', inventory_ref: 's3:media-bucket', spanCount: 4, errorSpanCount: 1 });
+    expect(buckets.find(n => n.label === 'not-in-inventory')!.meta.inventory_ref).toBeUndefined();
+    // Other AWS SDK calls are neither S3 nor external services.
+    expect(graph.nodes.some(n => n.kind === 'external')).toBe(false);
+    expect(graph.edges.find(e => e.target === media.id)).toMatchObject({ rel: 'calls', meta: { spanCount: 4 } });
+  });
+
+  it('draws other outbound peers as one external node per host, with path templates and no noise', () => {
+    const graph = buildTraceGraph([
+      client({ serverAddress: 'api.vendor.example', serverPort: 443, urlPath: '/v2/{id}/run', weight: 5 }),
+      client({ serverAddress: 'API.vendor.example.', urlPath: '/v2/{id}/status', status: 'error' }),
+      client({ serverAddress: '203.0.113.7', serverPort: 8080, urlPath: '/api/chat' }),
+      client({ serverAddress: '169.254.169.254', urlPath: '/latest/api/token' }),
+      client({ serverAddress: '127.0.0.1', urlPath: '/health' }),
+      client({ serverAddress: 'collector', urlPath: '/v1/metrics' }),
+      client({ serverAddress: 'db.internal', dbSystem: 'postgresql' }),
+      client({ kind: 'SERVER', serverAddress: 'api.example' }),
+    ], [], []);
+    const external = graph.nodes.filter(n => n.kind === 'external');
+    expect(external.map(n => n.label).sort()).toEqual(['203.0.113.7:8080', 'api.vendor.example']);
+    const vendor = external.find(n => n.label === 'api.vendor.example')!;
+    expect(vendor.meta).toMatchObject({ host: 'api.vendor.example', port: null, spanCount: 6, errorSpanCount: 1,
+      paths: [{ path: '/v2/{id}/run', count: 5, errors: 0 }, { path: '/v2/{id}/status', count: 1, errors: 1 }] });
+  });
+
+  it('labels an external node with peer.service when the caller declares one', () => {
+    const graph = buildTraceGraph([client({ serverAddress: 'api.vendor.example', peerService: 'vendor-jobs' })], [], []);
+    expect(graph.nodes.find(n => n.kind === 'external')).toMatchObject({ label: 'vendor-jobs', meta: { host: 'api.vendor.example' } });
+  });
+
+  it('edge-only aggregate rows draw edges without adding to the service totals', () => {
+    const graph = buildTraceGraph([
+      client({ kind: 'INTERNAL', status: 'unset', weight: 10, durationMs: 500 }),
+      client({ dbSystem: 'postgresql', dbHost: 'db.internal', weight: 4, edgeOnly: true }),
+      client({ serverAddress: 'api.vendor.example', weight: 2, edgeOnly: true, status: 'error' }),
+    ], [], []);
+    const service = graph.nodes.find(n => n.kind === 'service')!;
+    expect(service.meta).toMatchObject({ spanCount: 10, errorSpanCount: 0, sampledDurationMs: 500 });
+    expect(graph.edges.map(e => [e.rel, e.meta.spanCount]).sort()).toEqual([['calls', 2], ['queries', 4]]);
+  });
+});

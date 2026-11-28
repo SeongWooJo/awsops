@@ -7,8 +7,8 @@
 
 import type { Pool, PoolClient } from 'pg';
 import {
-  ClickHouseOtelAggregateSource, ClickHouseOtelTraceSource, TempoTraceSource, MetricsCallsSource,
-  otelAggregateShape, type TraceSource,
+  ClickHouseOtelAggregateSource, ClickHouseOtelTraceSource, TempoAggregateSource, TempoTraceSource,
+  MetricsCallsSource, otelAggregateShape, type TraceSource,
 } from '@/lib/trace-source';
 
 interface GraphQueryRow {
@@ -94,7 +94,9 @@ export async function loadGraphSources(pool: Pool): Promise<GraphSources> {
       sources.push(shape ? new ClickHouseOtelAggregateSource(row.integration_id, shape, template)
         : new ClickHouseOtelTraceSource(row.integration_id, template));
     } else if (mapper === 'tempo_v1') {
-      sources.push(new TempoTraceSource(row.integration_id));
+      // Opt-in: whole-window TraceQL-metrics aggregates instead of the newest-20-trace sample.
+      sources.push(process.env.TEMPO_TRACE_AGGREGATE_ENABLED === 'true'
+        ? new TempoAggregateSource(row.integration_id) : new TempoTraceSource(row.integration_id));
     } else if (mapper === 'servicegraph_v1' || mapper === 'istio_v1') {
       const kind = q?.tool === 'mimir_query' ? 'mimir' : 'prometheus';
       const promql = q?.args_template?.query;

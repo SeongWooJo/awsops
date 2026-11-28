@@ -365,7 +365,15 @@ export async function rebuildTraceGraph(
     if (deferred) return { ...emptyResult(), skipped: 1, reasons: [deferred] };
     infraUnavailable = true;
   }
-  const graph = buildTraceGraph(spans, calls, infraNodes, currentAccountId());
+  // S3 dependency nodes bind to host inventory buckets by name; binding is optional evidence,
+  // so a failed lookup only leaves the nodes unbound.
+  let s3Buckets: Set<string> | undefined;
+  if (spans.some(span => span.awsS3Bucket)) try {
+    const result = await graphTransaction(pool, true, client => client.query(
+      `SELECT resource_id FROM inventory_resources WHERE account_id = 'self' AND resource_type = 's3' LIMIT 10000`));
+    s3Buckets = new Set(result.rows.map(row => String(row.resource_id).toLowerCase()));
+  } catch { s3Buckets = undefined; }
+  const graph = buildTraceGraph(spans, calls, infraNodes, currentAccountId(), { s3Buckets });
   // Node selection follows edge volume: the heaviest edges claim both endpoints first, so a kept
   // dependency (db/queue/workload) always keeps its caller and many low-volume dependencies cannot
   // evict the services that use them. Remaining capacity goes to the remaining nodes by volume.

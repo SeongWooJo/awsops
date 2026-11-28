@@ -54,6 +54,9 @@ export AWSOPS_LOCAL_DATASOURCE_PORTS="${AWSOPS_LOCAL_DATASOURCE_PORTS:-}"
 # gate + worker gate. The LLM-generated variants stay off (they need Bedrock).
 export DATASOURCE_DIAGNOSIS_ENABLED="${DATASOURCE_DIAGNOSIS_ENABLED:-true}"
 export DIAG_DATASOURCES_ENABLED="${DIAG_DATASOURCES_ENABLED:-true}"
+# Service map from Tempo: count every span of the last hour inside Tempo (TraceQL metrics) instead
+# of fetching a newest-20-trace sample, so low-volume calls are not lost behind health checks.
+export TEMPO_TRACE_AGGREGATE_ENABLED="${TEMPO_TRACE_AGGREGATE_ENABLED:-true}"
 export AWSOPS_LOCAL_REPO_DIR="$REPO_DIR"
 
 WEB_HOST=127.0.0.1
