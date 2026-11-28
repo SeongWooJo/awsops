@@ -1,5 +1,10 @@
 # AWSops 맥 로컬 실행 / Running AWSops on a Mac
 
+> **대체됨 (2026-11-28).** 이 맥의 대시보드는 v2 로컬 모드로 옮겼다 — 브랜치 `SeongWooJo/awsops-v2-local`의
+> `docs/local-mode.md` · `scripts/v2/local/start-all.sh` (같은 `http://127.0.0.1:3000`). 이 v1 스크립트는
+> 기록과 되돌리기용으로 남겨 둔다. 다시 띄우려면 먼저 v2 를 끈다(같은 3000 포트).
+> Superseded by the v2 local mode on branch `SeongWooJo/awsops-v2-local`; kept for reference/rollback.
+
 1인 운영자가 맥에서 대시보드를 띄워 여러 AWS 계정을 **읽기 전용**으로 보는 방법이다.
 배경과 트레이드오프는 [ADR-010](../../docs/decisions/010-local-mac-single-operator.md).
 
