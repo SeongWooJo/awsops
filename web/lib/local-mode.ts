@@ -26,6 +26,24 @@ export function localUser(): User | null {
   };
 }
 
+/** Loopback ports of the operator's SSM datasource tunnels (scripts/v2/local/tunnel.sh). */
+function localDatasourcePorts(): Set<string> {
+  return new Set((process.env.AWSOPS_LOCAL_DATASOURCE_PORTS || '').split(',').map((p) => p.trim()).filter((p) => /^\d{1,5}$/.test(p)));
+}
+
+/** Local mode only: true for exactly http://127.0.0.1:<allow-listed tunnel port>. The SSRF guards
+ *  otherwise always block loopback; this narrow exception is what lets a tunnelled datasource work. */
+export function isLocalTunnelEndpoint(url: URL): boolean {
+  if (!isLocalMode()) return false;
+  return url.protocol === 'http:' && url.hostname === '127.0.0.1' && localDatasourcePorts().has(url.port);
+}
+
+/** Local mode only: file that replaces the integrations-credentials Secrets Manager secret. */
+export function localCredentialsFile(): string {
+  return process.env.AWSOPS_LOCAL_CREDENTIALS_FILE
+    || `${process.env.HOME || ''}/.config/awsops-v2/integrations-credentials.json`;
+}
+
 // Roles that authenticate with IAM tokens on Aurora get a local password each (set by
 // scripts/v2/local/migrate-local.mjs). Keyed by role so the web (awsops_web) and the
 // CLI publishers that require awsops_worker each connect as their own least-privilege role.

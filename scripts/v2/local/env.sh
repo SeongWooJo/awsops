@@ -44,6 +44,16 @@ export JOBS_QUEUE_URL="${JOBS_QUEUE_URL:-local-mode}"
 export FINOPS_BASELINE_ENABLED="${FINOPS_BASELINE_ENABLED:-true}"
 export NETWORK_PATH_CHECK_ENABLED="${NETWORK_PATH_CHECK_ENABLED:-true}"
 export POWERPIPE_MOD_DIR="${POWERPIPE_MOD_DIR:-$HOME/.local/share/awsops-v2/powerpipe}"
+# Datasources reached through SSM tunnels (scripts/v2/local/tunnel.sh) live on 127.0.0.1:<local-port>.
+# Loopback is normally always blocked by the SSRF guards; local mode allows exactly these ports.
+if [ -z "${AWSOPS_LOCAL_DATASOURCE_PORTS:-}" ] && [ -f "$HOME/.config/awsops-v2/tunnels.conf" ]; then
+    AWSOPS_LOCAL_DATASOURCE_PORTS="$(awk '!/^#/ && NF>=4 {print $4}' "$HOME/.config/awsops-v2/tunnels.conf" | paste -sd, -)"
+fi
+export AWSOPS_LOCAL_DATASOURCE_PORTS="${AWSOPS_LOCAL_DATASOURCE_PORTS:-}"
+# Datasource indexing (schema → dashboard cards, diagnostic signals, graph queries): web enqueue
+# gate + worker gate. The LLM-generated variants stay off (they need Bedrock).
+export DATASOURCE_DIAGNOSIS_ENABLED="${DATASOURCE_DIAGNOSIS_ENABLED:-true}"
+export DIAG_DATASOURCES_ENABLED="${DIAG_DATASOURCES_ENABLED:-true}"
 export AWSOPS_LOCAL_REPO_DIR="$REPO_DIR"
 
 WEB_HOST=127.0.0.1

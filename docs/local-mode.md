@@ -21,17 +21,21 @@ Decision record: [L-001](decisions/L001-local-mac-single-operator.md) (ADR-010 o
 | Jobs: `worker_jobs` ledger + SQS → Step Functions → Lambda/Fargate worker | ledger unchanged; `enqueueJob()` wakes `scripts/v2/local/run-jobs.sh` (`web/lib/local-jobs.ts`), which runs the **unmodified** `handlers.REGISTRY` via `worker_local.py` (only `db.connect` and the Steampipe URL are swapped). Local types: `compliance`, `finops_baseline`, `network_path`, `noop`; any other type is failed at once with "not available in local mode" |
 | Daily FinOps dispatcher (EventBridge) | manual: `scripts/v2/local/finops.sh` (`--force` to rerun the same day) |
 | Task role credentials | AWS CLI profile that assumes a **read-only viewer role** (`AWS_PROFILE`, default `awsops-local`) |
+| Datasource queries: BFF/worker invoke `<project>-agent-<kind>-mcp` Lambdas | `web/lib/mcp-lambda-invoke.ts` runs the **unmodified** `agent/lambda/<kind>_mcp.py` handler via `scripts/v2/local/connector.sh` (event on stdin); the worker's `datasource_index` gets the same through a local stand-in for boto3's Lambda client |
+| Private datasources reached from inside the VPC | `scripts/v2/local/tunnel.sh` SSM port-forwards (config `~/.config/awsops-v2/tunnels.conf`, not committed). The SSRF guards (web + connector) still block loopback, **except** exactly `http://127.0.0.1:<tunnel port>` in local mode (`AWSOPS_LOCAL_DATASOURCE_PORTS`, derived from that config) |
+| Integration credentials in one Secrets Manager secret | `~/.config/awsops-v2/integrations-credentials.json` (mode 600) — same map shape |
 
 ## Not available (yet)
 
-- Jobs that need AWS-hosted pieces: AI diagnosis report, insights, datasource indexing,
-  connector registration, SG-rule Athena scan (failed immediately with a clear message).
+- Jobs that need AWS-hosted pieces: AI diagnosis report, insights, connector registration,
+  SG-rule Athena scan (failed immediately with a clear message).
 - Network Path Check runs: upstream itself answers `unimplemented` for new runs in this release
   (live re-read not implemented) — not a local-mode limitation.
 - FinOps rightsizing rules need Compute Optimizer read access (and the account enrolled); the
   unattached-EBS rule works with inventory alone.
-- Datasource queries and connector registration (they invoke agent Lambdas), integration
-  credentials (Secrets Manager).
+- LLM-generated datasource content (NL→query, generated diagnostic signals) — needs a model.
+  Deterministic dashboard cards and diagnostic signals do work. Loki cards expect a
+  `job`/`app`/`namespace` label (Kubernetes-style); stacks labelled only by `service_name` get none.
 - AgentCore / AI with live data.
 - SG rule traffic evidence (S3 Flow Logs + Athena broker Lambda).
 
@@ -90,6 +94,12 @@ Each refresh is read-only AWS API calls through the viewer profile (about 15–4
 Other devices (optional): `bash scripts/v2/local/tailscale.sh on|off|status` — `tailscale serve`
 on the tailnet only (never `funnel`); open it by machine name. Everyone who reaches it is the local
 admin, so keep the tailnet to your own devices.
+
+Datasources behind SSM (optional): list them in `~/.config/awsops-v2/tunnels.conf`
+(`<name> <i-… | stack:<name>> <remote-port> <local-port>`), run `bash scripts/v2/local/tunnel.sh up`
+(also done by `start-all.sh`), then register them on **연동** as `http://127.0.0.1:<local-port>`.
+Tunnels use `AWSOPS_TUNNEL_PROFILE` (default `default`) because the viewer role cannot start SSM
+sessions. Registering runs the schema fetch and the `datasource_index` job (cards, signals).
 
 Local-line extra: inventory pages have **XLSX 내보내기** (`/api/inventory/export`) — a Summary sheet
 plus one sheet per resource type for the current scope, from the synced inventory (no AWS calls).

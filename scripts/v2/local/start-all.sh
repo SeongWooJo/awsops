@@ -19,6 +19,11 @@ docker start "$PG_CONTAINER" >/dev/null
 for _ in $(seq 1 30); do docker exec "$PG_CONTAINER" pg_isready -U awsops_admin -d awsops >/dev/null 2>&1 && break; sleep 1; done
 echo "  ready (127.0.0.1:$AWSOPS_LOCAL_DB_PORT)"
 
+if [ -f "$HOME/.config/awsops-v2/tunnels.conf" ]; then
+    echo "[2b] Datasource tunnels"
+    bash "$(dirname "$0")/tunnel.sh" up | sed 's/^/  /'
+fi
+
 echo "[3/3] Web"
 if lsof -nP -tiTCP@"$WEB_HOST":"$WEB_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
     echo "  already running on http://$WEB_HOST:$WEB_PORT"

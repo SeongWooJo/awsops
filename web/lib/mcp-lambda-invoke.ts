@@ -8,6 +8,9 @@
 // "MCP Lambda" = the transport mechanism (per-kind `${PROJECT}-agent-${kind}-mcp`). Distinct from the
 // user-facing "Connector" category (an external service). connector-invoke.ts is a thin compat shim.
 import { LambdaClient, InvokeCommand } from '@aws-sdk/client-lambda';
+import { spawn } from 'node:child_process';
+import { join } from 'node:path';
+import { isLocalMode } from './local-mode';
 
 const REGION = process.env.AWS_REGION || 'ap-northeast-2';
 const PROJECT = process.env.PROJECT || 'awsops-v2';
@@ -31,6 +34,32 @@ export interface ConnConfig {
   [field: string]: unknown;
 }
 
+const LOCAL_CONNECTOR_TIMEOUT_MS = 70_000;
+
+/** Local mode: run agent/lambda/<kind>_mcp.py's handler via scripts/v2/local/connector.sh with the
+ *  event on stdin; resolve with what the Lambda would have returned as its Payload (JSON text). */
+function invokeLocalConnector(kind: string, payload: Record<string, unknown>): Promise<string> {
+  const repo = process.env.AWSOPS_LOCAL_REPO_DIR;
+  if (!repo) return Promise.reject(new Error('local mode: AWSOPS_LOCAL_REPO_DIR is not set'));
+  return new Promise((resolve, reject) => {
+    const child = spawn('bash', [join(repo, 'scripts', 'v2', 'local', 'connector.sh'), kind], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: process.env,
+    });
+    let out = '';
+    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`local connector ${kind} timed out`)); }, LOCAL_CONNECTOR_TIMEOUT_MS);
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.resume(); // never surface stderr (it can echo endpoints); the exit status is enough
+    child.on('error', (e) => { clearTimeout(timer); reject(e); });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0) reject(new Error(`local connector ${kind} failed (exit ${code})`));
+      else resolve(out.trim().split('\n').pop() || '');
+    });
+    child.stdin.end(JSON.stringify(payload));
+  });
+}
+
 let lc: LambdaClient | null = null;
 function client(): LambdaClient {
   if (!lc) lc = new LambdaClient({ region: REGION });
@@ -51,12 +80,18 @@ export async function invokeMcpLambdaTool(opts: {
   const payload: Record<string, unknown> = { tool_name: tool, arguments: args };
   if (connConfig) payload.conn_config = connConfig;
 
-  const resp = await client().send(new InvokeCommand({
-    FunctionName: `${PROJECT}-agent-${kind}-mcp`,
-    Payload: Buffer.from(JSON.stringify(payload)),
-  }));
-  if (resp.FunctionError) throw new Error(`mcp lambda ${kind} invoke failed: ${resp.FunctionError}`);
-  const raw = resp.Payload ? Buffer.from(resp.Payload).toString('utf8') : '';
+  let raw: string;
+  if (isLocalMode()) {
+    // Local mode: run the same connector handler on this Mac (scripts/v2/local/connector.sh).
+    raw = await invokeLocalConnector(kind, payload);
+  } else {
+    const resp = await client().send(new InvokeCommand({
+      FunctionName: `${PROJECT}-agent-${kind}-mcp`,
+      Payload: Buffer.from(JSON.stringify(payload)),
+    }));
+    if (resp.FunctionError) throw new Error(`mcp lambda ${kind} invoke failed: ${resp.FunctionError}`);
+    raw = resp.Payload ? Buffer.from(resp.Payload).toString('utf8') : '';
+  }
   let env: { statusCode?: number; body?: string };
   try { env = JSON.parse(raw); } catch { throw new Error(`mcp lambda ${kind} returned non-JSON`); }
   const body = typeof env?.body === 'string' ? JSON.parse(env.body) : env;

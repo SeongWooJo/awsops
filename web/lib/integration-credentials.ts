@@ -13,6 +13,9 @@ import {
   PutSecretValueCommand,
 } from '@aws-sdk/client-secrets-manager';
 import { getPool } from '@/lib/db';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
+import { isLocalMode, localCredentialsFile } from '@/lib/local-mode';
 
 const REGION = process.env.AWS_REGION || 'ap-northeast-2';
 const SECRET_NAME =
@@ -42,11 +45,32 @@ function assertKnownSlug(slug: string): void {
   }
 }
 
+// Local mode: the map lives in a mode-600 file instead of Secrets Manager (see local-mode.ts).
+async function readSecretString(): Promise<string | undefined> {
+  if (isLocalMode()) {
+    try { return await readFile(localCredentialsFile(), 'utf8'); } catch { return undefined; }
+  }
+  const r = await client().send(new GetSecretValueCommand({ SecretId: SECRET_NAME }));
+  return r.SecretString;
+}
+
+async function writeSecretString(payload: string): Promise<void> {
+  if (isLocalMode()) {
+    const file = localCredentialsFile();
+    await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+    const tmp = `${file}.tmp-${process.pid}`;
+    await writeFile(tmp, payload, { mode: 0o600 });
+    await rename(tmp, file);
+    return;
+  }
+  await client().send(new PutSecretValueCommand({ SecretId: SECRET_NAME, SecretString: payload }));
+}
+
 async function readMap(): Promise<Record<string, unknown>> {
   try {
-    const r = await client().send(new GetSecretValueCommand({ SecretId: SECRET_NAME }));
-    if (!r.SecretString) return {};
-    const m = JSON.parse(r.SecretString);
+    const secretString = await readSecretString();
+    if (!secretString) return {};
+    const m = JSON.parse(secretString);
     return m && typeof m === 'object' && !Array.isArray(m) ? (m as Record<string, unknown>) : {};
   } catch (e: unknown) {
     if ((e as { name?: string })?.name === 'ResourceNotFoundException') return {};
@@ -73,7 +97,7 @@ async function mutateCredentialMap(
     if (Buffer.byteLength(payload, 'utf8') > MAX_SECRET_PAYLOAD_BYTES) {
       throw new Error('integration credentials payload exceeds size limit');
     }
-    await client().send(new PutSecretValueCommand({ SecretId: SECRET_NAME, SecretString: payload }));
+    await writeSecretString(payload);
     return; // BEGIN/COMMIT/ROLLBACK are owned by the outer span
   }
   const c = await getPool().connect();
@@ -86,7 +110,7 @@ async function mutateCredentialMap(
     if (Buffer.byteLength(payload, 'utf8') > MAX_SECRET_PAYLOAD_BYTES) {
       throw new Error('integration credentials payload exceeds size limit');
     }
-    await client().send(new PutSecretValueCommand({ SecretId: SECRET_NAME, SecretString: payload }));
+    await writeSecretString(payload);
     await c.query('COMMIT');
   } catch (e) {
     await c.query('ROLLBACK').catch(() => {});

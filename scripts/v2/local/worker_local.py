@@ -31,7 +31,7 @@ import compliance  # noqa: E402  (reads POWERPIPE_MOD_DIR at import)
 import db  # noqa: E402
 import handlers  # noqa: E402
 
-LOCAL_TYPES = {"compliance", "finops_baseline", "network_path", "noop", "noop-heavy"}
+LOCAL_TYPES = {"compliance", "finops_baseline", "network_path", "datasource_index", "noop", "noop-heavy"}
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 BATCH = 20
 
@@ -62,6 +62,39 @@ def _local_steampipe_url():
 
 db.connect = _local_connect
 compliance.steampipe_db_url = _local_steampipe_url
+
+
+class _LocalConnectorLambda:
+    """Stands in for boto3's Lambda client in datasource_index: `<project>-agent-<kind>-mcp` invokes
+    run the same connector handler locally (scripts/v2/local/connector.sh). Returns the Lambda-shaped
+    response so the upstream parsing/error classification is untouched."""
+
+    _CONNECTOR = os.path.join(HERE, "connector.sh")
+
+    def invoke(self, FunctionName, Payload, **_kwargs):  # noqa: N803 — boto3 signature
+        import io
+        import subprocess
+        kind = FunctionName.rsplit("-agent-", 1)[-1].removesuffix("-mcp")
+        proc = subprocess.run(["bash", self._CONNECTOR, kind], input=Payload, capture_output=True, timeout=90)
+        if proc.returncode != 0:
+            return {"FunctionError": "Unhandled", "Payload": io.BytesIO(b"{}")}
+        last = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else b"{}"
+        return {"Payload": io.BytesIO(last)}
+
+
+class _LocalBoto3:
+    def __init__(self, real):
+        self._real = real
+
+    def client(self, name, *args, **kwargs):
+        return _LocalConnectorLambda() if name == "lambda" else self._real.client(name, *args, **kwargs)
+
+    def __getattr__(self, attr):
+        return getattr(self._real, attr)
+
+
+import datasource_index  # noqa: E402
+datasource_index.boto3 = _LocalBoto3(datasource_index.boto3)
 
 
 def _log(msg):

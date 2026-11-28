@@ -9,6 +9,7 @@
 // now extended with a fixed-set literal-hostname-alias check (see isLoopbackHostname below) —
 // still not general DNS resolution, just a few known strings that are loopback without ever being
 // a literal IP.
+import { isLocalTunnelEndpoint } from './local-mode';
 
 function ipv4Blocked(a: number, b: number): boolean {
   return (
@@ -163,6 +164,8 @@ export function assertDatasourceEndpointAllowed(urlString: string): void {
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new Error(`endpoint scheme ${url.protocol} not allowed (http/https only)`);
   }
+  // Local mode only: an allow-listed SSM tunnel port on 127.0.0.1 (see local-mode.ts). Off otherwise.
+  if (isLocalTunnelEndpoint(url)) return;
   if (isAlwaysBlockedHost(url.hostname)) {
     throw new Error(`endpoint host ${url.hostname} is a metadata/loopback/link-local address (blocked)`);
   }
