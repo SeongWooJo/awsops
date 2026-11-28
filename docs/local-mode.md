@@ -100,6 +100,10 @@ Datasources behind SSM (optional): list them in `~/.config/awsops-v2/tunnels.con
 (also done by `start-all.sh`), then register them on **연동** as `http://127.0.0.1:<local-port>`.
 Tunnels use `AWSOPS_TUNNEL_PROFILE` (default `default`) because the viewer role cannot start SSM
 sessions. Registering runs the schema fetch and the `datasource_index` job (cards, signals).
+For Tempo, the **query** API (`http_listen_port`, usually 3200) must be reachable on the server —
+publishing it on the server's loopback (`127.0.0.1:3200:3200` in compose) is enough for SSM; the
+OTLP ingest port alone (4317) is not. A Tempo datasource feeds the service map (trace graph, rebuilt
+by each refresh) and the slow/error trace cards.
 
 Local-line extra: inventory pages have **XLSX 내보내기** (`/api/inventory/export`) — a Summary sheet
 plus one sheet per resource type for the current scope, from the synced inventory (no AWS calls).
